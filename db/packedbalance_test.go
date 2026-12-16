@@ -4,8 +4,11 @@ package db
 
 import (
 	"bytes"
+	"fmt"
 	"math"
 	"math/big"
+	"math/rand"
+	"strings"
 	"testing"
 )
 
@@ -154,5 +157,334 @@ func Test_newPackedUtxos_rejectsNonCanonical(t *testing.T) {
 				t.Errorf("newPackedUtxos accepted a non-canonical record")
 			}
 		})
+	}
+}
+
+// packedPair drives the same operations on an unpacked reference balance and on its packed twin
+type packedPair struct {
+	t      *testing.T
+	ref    *AddrBalance
+	packed *AddrBalance
+	log    []string
+}
+
+func newPackedPair(t *testing.T, utxos []Utxo) *packedPair {
+	varBuf := make([]byte, maxPackedBigintBytes)
+	src := &AddrBalance{Txs: 3, SentSat: *big.NewInt(70), BalanceSat: *big.NewInt(30), Utxos: utxos}
+	rec := packAddrBalance(src, nil, varBuf)
+	ref, err := unpackAddrBalance(rec, packedTestTxidLen, addressBalanceDetailUTXOIndexed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hdr, body := splitPackedTestRecord(rec)
+	p, ok := newPackedUtxos(append([]byte(nil), body...), packedTestTxidLen)
+	if !ok {
+		t.Fatal("newPackedUtxos rejected a canonical record")
+	}
+	hdr.packed = p
+	return &packedPair{t: t, ref: ref, packed: hdr}
+}
+
+func packedTestCopyUtxo(u *Utxo) *Utxo {
+	c := *u
+	c.BtxID = append([]byte(nil), u.BtxID...)
+	c.ValueSat = *new(big.Int).Set(&u.ValueSat)
+	return &c
+}
+
+func (pp *packedPair) add(u Utxo) {
+	pp.log = append(pp.log, fmt.Sprintf("add %x:%d h%d v%s", u.BtxID[:2], u.Vout, u.Height, u.ValueSat.String()))
+	pp.ref.addUtxo(packedTestCopyUtxo(&u))
+	pp.packed.addUtxo(packedTestCopyUtxo(&u))
+}
+
+func (pp *packedPair) insert(u Utxo) {
+	pp.log = append(pp.log, fmt.Sprintf("insertDisconnect %x:%d h%d v%s", u.BtxID[:2], u.Vout, u.Height, u.ValueSat.String()))
+	pp.ref.addUtxoInDisconnect(packedTestCopyUtxo(&u))
+	pp.packed.addUtxoInDisconnect(packedTestCopyUtxo(&u))
+}
+
+func (pp *packedPair) spend(txid []byte, vout int32) bool {
+	want := pp.ref.markUtxoAsSpent(txid, vout)
+	got := pp.packed.markUtxoAsSpent(txid, vout)
+	pp.log = append(pp.log, fmt.Sprintf("spend %x:%d -> ref %v packed %v", txid[:2], vout, want, got))
+	if got != want {
+		pp.t.Errorf("spend %x:%d found = %v, reference %v", txid[:2], vout, got, want)
+	}
+	return want
+}
+
+func (pp *packedPair) compact() {
+	pp.log = append(pp.log, "compactForDisconnect")
+	pp.ref.compactForDisconnect()
+	pp.packed.compactForDisconnect()
+}
+
+func (pp *packedPair) bytesEqual() bool {
+	varBuf := make([]byte, maxPackedBigintBytes)
+	want := packAddrBalance(pp.ref, nil, varBuf)
+	got := packAddrBalance(pp.packed, nil, varBuf)
+	if !bytes.Equal(got, want) {
+		pp.t.Errorf("packed record differs from reference\n got %x\nwant %x", got, want)
+		return false
+	}
+	return true
+}
+
+func packedTestTxid(b byte) []byte {
+	txid := make([]byte, packedTestTxidLen)
+	txid[0] = b
+	txid[31] = 0xBB
+	return txid
+}
+
+func packedTestUtxo(txid byte, vout int32, height uint32) Utxo {
+	return Utxo{BtxID: packedTestTxid(txid), Vout: vout, Height: height, ValueSat: *big.NewInt(int64(txid)*100 + int64(vout))}
+}
+
+// packedTestFillers returns n utxos of distinct txids 0x80.. all with vout 9
+func packedTestFillers(n int) []Utxo {
+	var utxos []Utxo
+	for i := 0; i < n; i++ {
+		utxos = append(utxos, packedTestUtxo(byte(0x80+i), 9, uint32(100+i)))
+	}
+	return utxos
+}
+
+func Test_packedUtxos_quirkStop(t *testing.T) {
+	const A, B = 1, 2
+	layout := []Utxo{packedTestUtxo(A, 0, 10), packedTestUtxo(B, 1, 11), packedTestUtxo(A, 1, 12)}
+	// with the utxo index on, the lookup of A:1 starts at A:0 and stops at B:1
+	pp := newPackedPair(t, append(append([]Utxo(nil), layout...), packedTestFillers(13)...))
+	if pp.spend(packedTestTxid(A), 1) {
+		t.Error("reference found A:1 with the utxo index on, the quirk is not reproduced")
+	}
+	pp.bytesEqual()
+	if s := pp.packed.packed.stats; s.quirkStops != 1 || s.notFound != 1 || s.spends != 0 {
+		t.Errorf("stats = %+v, want 1 quirk stop, 1 not found, 0 spends", s)
+	}
+	// without the index the linear search finds it
+	pp = newPackedPair(t, append([]Utxo(nil), layout...))
+	if !pp.spend(packedTestTxid(A), 1) {
+		t.Error("reference did not find A:1 by linear search")
+	}
+	pp.bytesEqual()
+	if s := pp.packed.packed.stats; s.quirkStops != 0 || s.spends != 1 {
+		t.Errorf("stats = %+v, want 0 quirk stops, 1 spend", s)
+	}
+}
+
+func Test_packedUtxos_spendCrossesIntoExtras(t *testing.T) {
+	const A, B, C = 1, 2, 3
+	stored := []Utxo{packedTestUtxo(A, 0, 10), packedTestUtxo(A, 1, 10)}
+	stored = append(stored, packedTestFillers(16)...)
+	pp := newPackedPair(t, stored)
+	// outputs of the same block, A also exists in the stored part
+	pp.add(packedTestUtxo(A, 2, 200))
+	pp.add(packedTestUtxo(B, 3, 200))
+	pp.add(packedTestUtxo(C, 2, 200))
+	pp.add(packedTestUtxo(A, 3, 200))
+	if !pp.spend(packedTestTxid(A), 2) {
+		t.Error("A:2 not found across the stored/extra boundary")
+	}
+	// A:3 lookup starts at the stored A:0 and stops at the extra B:3
+	if pp.spend(packedTestTxid(A), 3) {
+		t.Error("A:3 found, expected the stop at B:3")
+	}
+	if !pp.spend(packedTestTxid(C), 2) {
+		t.Error("C:2 not found")
+	}
+	if !pp.spend(packedTestTxid(A), 1) {
+		t.Error("A:1 not found")
+	}
+	pp.bytesEqual()
+}
+
+func Test_packedUtxos_mapOffThenOn(t *testing.T) {
+	const A, B, D, E, F = 1, 2, 4, 5, 6
+	stored := []Utxo{
+		packedTestUtxo(A, 0, 10), packedTestUtxo(B, 1, 10), packedTestUtxo(A, 1, 10),
+		packedTestUtxo(D, 0, 11), packedTestUtxo(E, 2, 11), packedTestUtxo(D, 2, 11),
+	}
+	stored = append(stored, packedTestFillers(11)...)
+	pp := newPackedPair(t, stored)
+	// insert after A:0 and before B:1, the utxo index is dropped
+	pp.insert(packedTestUtxo(A, 0, 9))
+	// linear search now finds A:1 past B:1
+	if !pp.spend(packedTestTxid(A), 1) {
+		t.Error("A:1 not found by linear search after a disconnect insert")
+	}
+	// an add switches the index back on
+	pp.add(packedTestUtxo(F, 0, 300))
+	if pp.spend(packedTestTxid(D), 2) {
+		t.Error("D:2 found, expected the stop at E:2 with the index back on")
+	}
+	if !pp.spend(packedTestTxid(F), 0) {
+		t.Error("F:0 not found")
+	}
+	pp.bytesEqual()
+	if s := pp.packed.packed.stats; s.inserts != 1 || s.quirkStops != 1 {
+		t.Errorf("stats = %+v, want 1 insert, 1 quirk stop", s)
+	}
+}
+
+func Test_packedUtxos_disconnectInsertOrder(t *testing.T) {
+	const A, B, X = 1, 2, 7
+	for _, fillers := range []int{0, 20} {
+		t.Run(fmt.Sprint("fillers=", fillers), func(t *testing.T) {
+			stored := []Utxo{packedTestUtxo(A, 0, 10), packedTestUtxo(A, 2, 10), packedTestUtxo(A, 5, 10), packedTestUtxo(B, 0, 11)}
+			stored = append(stored, packedTestFillers(fillers)...)
+			pp := newPackedPair(t, stored)
+			pp.insert(packedTestUtxo(A, 3, 10))
+			pp.insert(packedTestUtxo(X, 7, 12))
+			if !pp.bytesEqual() {
+				return
+			}
+			var want []Utxo
+			want = append(want, stored[0], stored[1], packedTestUtxo(A, 3, 10), stored[2])
+			want = append(want, stored[3:]...)
+			want = append(want, packedTestUtxo(X, 7, 12))
+			varBuf := make([]byte, maxPackedBigintBytes)
+			exp := packAddrBalance(&AddrBalance{Txs: 3, SentSat: *big.NewInt(70), BalanceSat: *big.NewInt(30), Utxos: want}, nil, varBuf)
+			if got := packAddrBalance(pp.packed, nil, varBuf); !bytes.Equal(got, exp) {
+				t.Errorf("order differs\n got %x\nwant %x", got, exp)
+			}
+		})
+	}
+}
+
+func Test_packedUtxos_spentWordBoundary(t *testing.T) {
+	utxos := packedTestUtxos(300, nil)
+	pp := newPackedPair(t, utxos)
+	for _, i := range []int{63, 64, 65, 200} {
+		if !pp.spend(utxos[i].BtxID, utxos[i].Vout) {
+			t.Errorf("utxo %d not found", i)
+		}
+	}
+	p := pp.packed.packed
+	for _, i := range []int{62, 63, 64, 65, 66, 199, 200, 201} {
+		want := i == 63 || i == 64 || i == 65 || i == 200
+		if p.isSpent(i) != want {
+			t.Errorf("isSpent(%d) = %v, want %v", i, p.isSpent(i), want)
+		}
+	}
+	pp.bytesEqual()
+}
+
+func Test_packedUtxos_differential(t *testing.T) {
+	sizes := []int{0, 1, 15, 16, 17, 64, 400}
+	huge, _ := new(big.Int).SetString("98765432109876543210987654321", 10)
+	var total packedStats
+	var insertOps, highWordSpends int
+	for seed := int64(1); seed <= 5000; seed++ {
+		rnd := rand.New(rand.NewSource(seed))
+		pool := make([][]byte, 8)
+		for i := range pool {
+			pool[i] = make([]byte, packedTestTxidLen)
+			rnd.Read(pool[i])
+			// a shared 8-byte prefix for some txids exercises the full compare after the prefix fast path
+			if i%4 == 1 {
+				copy(pool[i], pool[i-1][:8])
+			}
+		}
+		fresh := func() []byte {
+			b := make([]byte, packedTestTxidLen)
+			rnd.Read(b)
+			return b
+		}
+		height := uint32(1000)
+		value := func() big.Int {
+			switch rnd.Intn(5) {
+			case 0:
+				return *big.NewInt(0)
+			case 1:
+				return *new(big.Int).Add(huge, big.NewInt(rnd.Int63()))
+			default:
+				return *big.NewInt(rnd.Int63n(1 << 40))
+			}
+		}
+		nextHeight := func() uint32 {
+			if rnd.Intn(10) == 0 {
+				return height - uint32(rnd.Intn(500))
+			}
+			height += uint32(rnd.Intn(3))
+			return height
+		}
+		n := sizes[rnd.Intn(len(sizes))]
+		stored := make([]Utxo, n)
+		for i := range stored {
+			stored[i] = Utxo{BtxID: pool[rnd.Intn(len(pool))], Vout: int32(rnd.Intn(6)), Height: nextHeight(), ValueSat: value()}
+		}
+		pp := newPackedPair(t, stored)
+		var spentOutpoints []Utxo
+		for op := 0; op < 40; op++ {
+			switch kind := rnd.Intn(7); kind {
+			case 0:
+				pp.add(Utxo{BtxID: fresh(), Vout: int32(rnd.Intn(6)), Height: nextHeight(), ValueSat: value()})
+			case 1:
+				pp.add(Utxo{BtxID: pool[rnd.Intn(len(pool))], Vout: int32(rnd.Intn(6)), Height: nextHeight(), ValueSat: value()})
+			case 2, 5:
+				var live []*Utxo
+				for i := range pp.ref.Utxos {
+					if pp.ref.Utxos[i].Vout >= 0 {
+						live = append(live, &pp.ref.Utxos[i])
+					}
+				}
+				if len(live) == 0 {
+					continue
+				}
+				u := live[rnd.Intn(len(live))]
+				txid, vout := u.BtxID, u.Vout
+				if kind == 5 {
+					// same vout, another txid of the pool
+					for bytes.Equal(txid, u.BtxID) {
+						txid = pool[rnd.Intn(len(pool))]
+					}
+				}
+				if pp.spend(txid, vout) && bytes.Equal(txid, u.BtxID) {
+					spentOutpoints = append(spentOutpoints, Utxo{BtxID: txid, Vout: vout})
+				}
+			case 3:
+				if len(spentOutpoints) == 0 {
+					continue
+				}
+				u := spentOutpoints[rnd.Intn(len(spentOutpoints))]
+				pp.spend(u.BtxID, u.Vout)
+			case 4:
+				if rnd.Intn(2) == 0 {
+					pp.spend(fresh(), int32(rnd.Intn(6)))
+				} else {
+					pp.spend(pool[rnd.Intn(len(pool))], int32(rnd.Intn(6)))
+				}
+			case 6:
+				insertOps++
+				txid := pool[rnd.Intn(len(pool))]
+				if rnd.Intn(4) == 0 {
+					txid = fresh()
+				}
+				pp.insert(Utxo{BtxID: txid, Vout: int32(rnd.Intn(6)), Height: nextHeight(), ValueSat: value()})
+			}
+		}
+		if seed%2 == 0 {
+			pp.compact()
+		}
+		p := pp.packed.packed
+		for w := 1; w < len(p.spent); w++ {
+			if p.spent[w] != 0 {
+				highWordSpends++
+			}
+		}
+		if !pp.bytesEqual() || t.Failed() {
+			t.Fatalf("seed %d, n %d, ops:\n%s", seed, n, strings.Join(pp.log, "\n"))
+		}
+		total.appends += p.stats.appends
+		total.spends += p.stats.spends
+		total.notFound += p.stats.notFound
+		total.quirkStops += p.stats.quirkStops
+		total.inserts += p.stats.inserts
+	}
+	t.Logf("aggregate stats %+v, insertDisconnect ops %d, spent words past the first %d", total, insertOps, highWordSpends)
+	if total.quirkStops == 0 || total.inserts == 0 || total.notFound == 0 || total.spends == 0 || insertOps == 0 || highWordSpends == 0 {
+		t.Errorf("differential test did not exercise all paths: %+v, insertDisconnect ops %d, spent words past the first %d", total, insertOps, highWordSpends)
 	}
 }

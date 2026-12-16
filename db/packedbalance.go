@@ -1,9 +1,14 @@
 package db
 
 import (
+	"bytes"
+	"encoding/binary"
+	"encoding/hex"
 	"math"
+	"sort"
 
 	vlq "github.com/bsm/go-vlq"
+	"github.com/golang/glog"
 )
 
 // packedUtxos keeps the UTXO list of a very large address balance record in its packed form instead of one
@@ -16,6 +21,20 @@ type packedUtxos struct {
 	off     []uint32 // n+1 entry boundaries in raw, entry i is raw[off[i]:off[i+1]]
 	spent   []uint64 // bitset over the stored entries
 	extra   []Utxo   // entries appended after the stored ones, Vout < 0 marks a spent entry
+	// order is the list order once an entry was inserted in the middle, ids below len(off)-1 are stored entries,
+	// the others index extra. Before that the list is the stored entries followed by extra.
+	order []uint32
+	// mapOn mirrors a non-empty AddrBalance.utxosMap, which decides how the unpacked path looks up a spent utxo
+	mapOn bool
+	stats packedStats
+}
+
+type packedStats struct {
+	appends    int // entries added at the end, including disconnect inserts which end up there
+	spends     int // utxos marked as spent
+	notFound   int // spends of a utxo that was not found, including quirkStops
+	quirkStops int // spends not found because the indexed lookup stopped at another tx with the same vout
+	inserts    int // disconnect inserts in the middle of the list
 }
 
 // canonicalVaruint returns the length of the varuint at the start of b, or 0 if b does not start with a varuint
@@ -81,6 +100,7 @@ func newPackedUtxos(body []byte, txidLen int) (p *packedUtxos, ok bool) {
 		raw:     body,
 		off:     off,
 		spent:   make([]uint64, (len(off)-1+63)/64),
+		mapOn:   len(off)-1 >= 16,
 	}, true
 }
 
@@ -93,11 +113,248 @@ func (p *packedUtxos) isSpent(i int) bool {
 	return p.spent[i>>6]&(1<<(uint(i)&63)) != 0
 }
 
+func (p *packedUtxos) stored() int {
+	return len(p.off) - 1
+}
+
+// listLen returns the length of the virtual list, which is the unpacked Utxos slice of the same balance
+func (p *packedUtxos) listLen() int {
+	if p.order != nil {
+		return len(p.order)
+	}
+	return p.count()
+}
+
+// id returns the id of the entry at position k of the list
+func (p *packedUtxos) id(k int) int {
+	if p.order != nil {
+		return int(p.order[k])
+	}
+	return k
+}
+
+func (p *packedUtxos) txid(id int) []byte {
+	if n := p.stored(); id >= n {
+		return p.extra[id-n].BtxID
+	}
+	o := p.off[id]
+	return p.raw[o : o+uint32(p.txidLen)]
+}
+
+// vout returns the vout of the entry, -1 if it is spent, like Utxo.Vout in the unpacked list
+func (p *packedUtxos) vout(id int) int32 {
+	if n := p.stored(); id >= n {
+		return p.extra[id-n].Vout
+	}
+	if p.isSpent(id) {
+		return -1
+	}
+	v, _ := unpackVaruint(p.raw[p.off[id]+uint32(p.txidLen):])
+	return int32(v)
+}
+
+func (p *packedUtxos) height(id int) uint32 {
+	if n := p.stored(); id >= n {
+		return p.extra[id-n].Height
+	}
+	b := p.raw[p.off[id]+uint32(p.txidLen):]
+	_, l := unpackVaruint(b)
+	h, _ := unpackVaruint(b[l:])
+	return uint32(h)
+}
+
+func (p *packedUtxos) live(id int) bool {
+	if n := p.stored(); id >= n {
+		return p.extra[id-n].Vout >= 0
+	}
+	return !p.isSpent(id)
+}
+
+func (p *packedUtxos) markSpent(id int) {
+	if n := p.stored(); id >= n {
+		p.extra[id-n].Vout = -1
+		return
+	}
+	p.spent[id>>6] |= 1 << (uint(id) & 63)
+}
+
+// txidPrefix returns the first 8 bytes of txid for a fast comparison before bytes.Equal
+func txidPrefix(txid []byte) uint64 {
+	if len(txid) < 8 {
+		return 0
+	}
+	return binary.LittleEndian.Uint64(txid)
+}
+
+func (p *packedUtxos) txidEqual(id int, txid []byte, prefix uint64) bool {
+	t := p.txid(id)
+	return txidPrefix(t) == prefix && bytes.Equal(t, txid)
+}
+
+// firstIndex returns the first position of txid in the list, spent entries included, or -1. It is the value
+// utxosMap holds for txid while the map is in use.
+func (p *packedUtxos) firstIndex(txid []byte, prefix uint64) int {
+	l := p.listLen()
+	for k := 0; k < l; k++ {
+		if p.txidEqual(p.id(k), txid, prefix) {
+			return k
+		}
+	}
+	return -1
+}
+
+// add appends u like AddrBalance.addUtxo, the utxo index is in use from 16 entries on
+func (p *packedUtxos) add(u *Utxo) {
+	id := p.count()
+	p.extra = append(p.extra, *u)
+	if p.order != nil {
+		p.order = append(p.order, uint32(id))
+	}
+	p.mapOn = p.listLen() >= 16
+	p.stats.appends++
+}
+
+// spend marks btxID:vout as spent with the same lookup as AddrBalance.markUtxoAsSpent and reports whether it was
+// found. With the utxo index in use the unpacked path scans from the first entry of btxID and gives up at the
+// first entry with the same vout, even if it belongs to another tx; that outcome is reproduced here.
+func (p *packedUtxos) spend(btxID []byte, vout int32) bool {
+	prefix := txidPrefix(btxID)
+	l := p.listLen()
+	if p.mapOn {
+		if f := p.firstIndex(btxID, prefix); f >= 0 {
+			for k := f; k < l; k++ {
+				id := p.id(k)
+				if p.vout(id) == vout {
+					if p.txidEqual(id, btxID, prefix) {
+						p.markSpent(id)
+						p.stats.spends++
+						return true
+					}
+					p.stats.quirkStops++
+					glog.Warningf("packed balance: utxo %s:%d lookup stopped at another tx with the same vout (same outcome as unpacked path)", hex.EncodeToString(btxID), vout)
+					break
+				}
+			}
+		}
+	} else {
+		for k := 0; k < l; k++ {
+			id := p.id(k)
+			if p.txidEqual(id, btxID, prefix) && p.vout(id) == vout {
+				p.markSpent(id)
+				p.stats.spends++
+				return true
+			}
+		}
+	}
+	p.stats.notFound++
+	return false
+}
+
+// insertDisconnect adds u like AddrBalance.addUtxoInDisconnect: after the entries of the same tx with a vout not
+// above u.Vout, which drops the utxo index, or at the end if the tx is not in the list or its entries run to the end
+func (p *packedUtxos) insertDisconnect(u *Utxo) {
+	prefix := txidPrefix(u.BtxID)
+	if f := p.firstIndex(u.BtxID, prefix); f >= 0 {
+		l := p.listLen()
+		for k := f; k < l; k++ {
+			id := p.id(k)
+			if p.vout(id) > u.Vout || !p.txidEqual(id, u.BtxID, prefix) {
+				p.insertAt(k, u)
+				p.mapOn = false
+				p.stats.inserts++
+				return
+			}
+		}
+	}
+	p.add(u)
+}
+
+func (p *packedUtxos) insertAt(k int, u *Utxo) {
+	if p.order == nil {
+		c := p.count()
+		p.order = make([]uint32, c, c+c/16+16)
+		for i := range p.order {
+			p.order[i] = uint32(i)
+		}
+	}
+	id := p.count()
+	p.extra = append(p.extra, *u)
+	p.order = append(p.order, 0)
+	copy(p.order[k+1:], p.order[k:])
+	p.order[k] = uint32(id)
+}
+
+type packedHeightOrder struct {
+	order   []uint32
+	heights []uint32
+}
+
+func (s *packedHeightOrder) Len() int           { return len(s.order) }
+func (s *packedHeightOrder) Less(i, j int) bool { return s.heights[i] < s.heights[j] }
+func (s *packedHeightOrder) Swap(i, j int) {
+	s.order[i], s.order[j] = s.order[j], s.order[i]
+	s.heights[i], s.heights[j] = s.heights[j], s.heights[i]
+}
+
+// compactForDisconnect drops the spent entries and stable sorts the rest by height, like storeBalancesDisconnect
+// does with the unpacked list. The balance is only stored afterwards, the lookup state is not maintained.
+func (p *packedUtxos) compactForDisconnect() {
+	l := p.listLen()
+	sorted := true
+	var last uint32
+	first := true
+	for k := 0; k < l; k++ {
+		id := p.id(k)
+		if !p.live(id) {
+			continue
+		}
+		h := p.height(id)
+		if !first && h < last {
+			sorted = false
+			break
+		}
+		last, first = h, false
+	}
+	if sorted {
+		// spent entries are skipped on emit, only an explicit order needs them removed
+		if p.order != nil {
+			o := p.order[:0]
+			for _, id := range p.order {
+				if p.live(int(id)) {
+					o = append(o, id)
+				}
+			}
+			p.order = o
+		}
+		return
+	}
+	s := packedHeightOrder{order: make([]uint32, 0, l), heights: make([]uint32, 0, l)}
+	for k := 0; k < l; k++ {
+		id := p.id(k)
+		if p.live(id) {
+			s.order = append(s.order, uint32(id))
+			s.heights = append(s.heights, p.height(id))
+		}
+	}
+	sort.Stable(&s)
+	p.order = s.order
+}
+
+func (p *packedUtxos) appendExtra(buf []byte, u *Utxo, varBuf []byte) []byte {
+	buf = append(buf, u.BtxID...)
+	l := packVaruint(uint(u.Vout), varBuf)
+	buf = append(buf, varBuf[:l]...)
+	l = packVaruint(uint(u.Height), varBuf)
+	buf = append(buf, varBuf[:l]...)
+	l = packBigint(&u.ValueSat, varBuf)
+	return append(buf, varBuf[:l]...)
+}
+
 // appendPacked emits the record like packAddrBalance would for the equivalent unpacked balance: the header
-// from ab, the live stored entries copied verbatim and then the live added entries.
+// from ab and the live entries in list order, stored entries copied verbatim, added ones encoded.
 func (p *packedUtxos) appendPacked(ab *AddrBalance, buf, varBuf []byte) []byte {
 	buf = buf[:0]
-	if need := len(p.raw) + 3*vlq.MaxLen64; cap(buf) < need {
+	if need := len(p.raw) + 3*vlq.MaxLen64 + len(p.extra)*(p.txidLen+2*vlq.MaxLen32+maxPackedBigintBytes); cap(buf) < need {
 		buf = make([]byte, 0, need)
 	}
 	l := packVaruint(uint(ab.Txs), varBuf)
@@ -106,31 +363,49 @@ func (p *packedUtxos) appendPacked(ab *AddrBalance, buf, varBuf []byte) []byte {
 	buf = append(buf, varBuf[:l]...)
 	l = packBigint(&ab.BalanceSat, varBuf)
 	buf = append(buf, varBuf[:l]...)
-	// copy runs of live stored entries at once
-	n := len(p.off) - 1
-	for i := 0; i < n; {
-		if p.isSpent(i) {
-			i++
+	n := p.stored()
+	if p.order == nil {
+		// copy runs of live stored entries at once
+		for i := 0; i < n; {
+			if p.isSpent(i) {
+				i++
+				continue
+			}
+			j := i + 1
+			for j < n && !p.isSpent(j) {
+				j++
+			}
+			buf = append(buf, p.raw[p.off[i]:p.off[j]]...)
+			i = j
+		}
+		for i := range p.extra {
+			if u := &p.extra[i]; u.Vout >= 0 {
+				buf = p.appendExtra(buf, u, varBuf)
+			}
+		}
+		return buf
+	}
+	for k := 0; k < len(p.order); {
+		id := int(p.order[k])
+		if id >= n {
+			if u := &p.extra[id-n]; u.Vout >= 0 {
+				buf = p.appendExtra(buf, u, varBuf)
+			}
+			k++
 			continue
 		}
-		j := i + 1
-		for j < n && !p.isSpent(j) {
+		if p.isSpent(id) {
+			k++
+			continue
+		}
+		// copy runs of consecutive live stored entries at once
+		j := id + 1
+		k++
+		for k < len(p.order) && int(p.order[k]) == j && j < n && !p.isSpent(j) {
 			j++
+			k++
 		}
-		buf = append(buf, p.raw[p.off[i]:p.off[j]]...)
-		i = j
-	}
-	for i := range p.extra {
-		u := &p.extra[i]
-		if u.Vout >= 0 {
-			buf = append(buf, u.BtxID...)
-			l = packVaruint(uint(u.Vout), varBuf)
-			buf = append(buf, varBuf[:l]...)
-			l = packVaruint(uint(u.Height), varBuf)
-			buf = append(buf, varBuf[:l]...)
-			l = packBigint(&u.ValueSat, varBuf)
-			buf = append(buf, varBuf[:l]...)
-		}
+		buf = append(buf, p.raw[p.off[id]:p.off[j]]...)
 	}
 	return buf
 }

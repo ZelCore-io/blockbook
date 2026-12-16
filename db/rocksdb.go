@@ -869,6 +869,10 @@ func (ab *AddrBalance) ReceivedSat() *big.Int {
 
 // addUtxo
 func (ab *AddrBalance) addUtxo(u *Utxo) {
+	if ab.packed != nil {
+		ab.packed.add(u)
+		return
+	}
 	ab.Utxos = append(ab.Utxos, *u)
 	ab.manageUtxoMap(u)
 }
@@ -895,6 +899,10 @@ func (ab *AddrBalance) manageUtxoMap(u *Utxo) {
 
 // on disconnect, the added utxos must be inserted in the right position so that utxosMap index works
 func (ab *AddrBalance) addUtxoInDisconnect(u *Utxo) {
+	if ab.packed != nil {
+		ab.packed.insertDisconnect(u)
+		return
+	}
 	insert := -1
 	if len(ab.utxosMap) > 0 {
 		if i, e := ab.utxosMap[string(u.BtxID)]; e {
@@ -932,14 +940,22 @@ func (ab *AddrBalance) addUtxoInDisconnect(u *Utxo) {
 // markUtxoAsSpent finds outpoint btxID:vout in utxos and marks it as spent
 // for small number of utxos the linear search is done, for larger number there is a hashmap index
 // it is much faster than removing the utxo from the slice as it would cause in memory reallocations
-func (ab *AddrBalance) markUtxoAsSpent(btxID []byte, vout int32) {
+// it returns false if the utxo was not found
+func (ab *AddrBalance) markUtxoAsSpent(btxID []byte, vout int32) bool {
+	if ab.packed != nil {
+		if ab.packed.spend(btxID, vout) {
+			return true
+		}
+		glog.Errorf("Utxo %s:%d not found, packed balance", hex.EncodeToString(btxID), vout)
+		return false
+	}
 	if len(ab.utxosMap) == 0 {
 		for i := range ab.Utxos {
 			utxo := &ab.Utxos[i]
 			if utxo.Vout == vout && *(*int)(unsafe.Pointer(&utxo.BtxID[0])) == *(*int)(unsafe.Pointer(&btxID[0])) && bytes.Equal(utxo.BtxID, btxID) {
 				// mark utxo as spent by setting vout=-1
 				utxo.Vout = -1
-				return
+				return true
 			}
 		}
 	} else {
@@ -951,7 +967,7 @@ func (ab *AddrBalance) markUtxoAsSpent(btxID []byte, vout int32) {
 					if bytes.Equal(utxo.BtxID, btxID) {
 						// mark utxo as spent by setting vout=-1
 						utxo.Vout = -1
-						return
+						return true
 					}
 					break
 				}
@@ -959,6 +975,7 @@ func (ab *AddrBalance) markUtxoAsSpent(btxID []byte, vout int32) {
 		}
 	}
 	glog.Errorf("Utxo %s:%d not found, utxosMap size %d", hex.EncodeToString(btxID), vout, len(ab.utxosMap))
+	return false
 }
 
 type blockTxs struct {
@@ -2163,24 +2180,34 @@ func (d *RocksDB) DisconnectBlockRangeBitcoinType(lower uint32, higher uint32) e
 func (d *RocksDB) storeBalancesDisconnect(wb *grocksdb.WriteBatch, balances map[string]*AddrBalance) {
 	for _, b := range balances {
 		if b != nil {
-			// remove spent utxos
-			us := make([]Utxo, 0, len(b.Utxos))
-			for _, u := range b.Utxos {
-				// remove utxos marked as spent
-				if u.Vout >= 0 {
-					us = append(us, u)
-				}
-			}
-			b.Utxos = us
-			// sort utxos by height
-			sort.SliceStable(b.Utxos, func(i, j int) bool {
-				return b.Utxos[i].Height < b.Utxos[j].Height
-			})
+			b.compactForDisconnect()
 		}
 	}
 	d.storeBalances(wb, balances)
 
 }
+
+// compactForDisconnect removes the utxos marked as spent and sorts the rest by height
+func (ab *AddrBalance) compactForDisconnect() {
+	if ab.packed != nil {
+		ab.packed.compactForDisconnect()
+		return
+	}
+	// remove spent utxos
+	us := make([]Utxo, 0, len(ab.Utxos))
+	for _, u := range ab.Utxos {
+		// remove utxos marked as spent
+		if u.Vout >= 0 {
+			us = append(us, u)
+		}
+	}
+	ab.Utxos = us
+	// sort utxos by height
+	sort.SliceStable(ab.Utxos, func(i, j int) bool {
+		return ab.Utxos[i].Height < ab.Utxos[j].Height
+	})
+}
+
 func dirSize(path string) (int64, error) {
 	var size int64
 	err := filepath.Walk(path, func(_ string, info os.FileInfo, err error) error {
