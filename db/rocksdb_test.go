@@ -569,6 +569,27 @@ func testTxCache(t *testing.T, d *RocksDB, b *bchain.Block, tx *bchain.Tx) {
 // 6) Reconnect block 2 and check
 // After each step, the content of DB is examined and any difference against expected state is regarded as failure
 func TestRocksDB_Index_BitcoinType(t *testing.T) {
+	testRocksDBIndexBitcoinType(t)
+}
+
+// TestRocksDB_Index_BitcoinType_Packed runs the same fixture with every balance record handled in packed form
+func TestRocksDB_Index_BitcoinType_Packed(t *testing.T) {
+	forcePackedBalances(t)
+	testRocksDBIndexBitcoinType(t)
+	if n := packedBalanceLoads.Load(); n == 0 {
+		t.Fatal("packed path was not used, packedBalanceLoads == 0")
+	}
+}
+
+// forcePackedBalances makes every balance record qualify for the packed representation and resets the load counter
+func forcePackedBalances(t *testing.T) {
+	old := packedBalanceMinSize
+	packedBalanceMinSize = 0
+	packedBalanceLoads.Store(0)
+	t.Cleanup(func() { packedBalanceMinSize = old })
+}
+
+func testRocksDBIndexBitcoinType(t *testing.T) {
 	d := setupRocksDB(t, &testBitcoinParser{
 		BitcoinParser: bitcoinTestnetParser(),
 	})
@@ -794,6 +815,22 @@ func TestRocksDB_Index_BitcoinType(t *testing.T) {
 }
 
 func Test_BulkConnect_BitcoinType(t *testing.T) {
+	testBulkConnectBitcoinType(t)
+}
+
+// Test_BulkConnect_BitcoinType_Packed runs the same fixture with every balance record handled in packed form.
+// The plain fixture keeps all balances in memory, so it never reloads one from the db. The heap flush variant
+// stores the balances after block 1 and loads them again in block 2, which is where packed balances are read.
+func Test_BulkConnect_BitcoinType_Packed(t *testing.T) {
+	forcePackedBalances(t)
+	testBulkConnectBitcoinType(t)
+	testBulkConnectBitcoinTypeHeapFlush(t)
+	if n := packedBalanceLoads.Load(); n == 0 {
+		t.Fatal("packed path was not used, packedBalanceLoads == 0")
+	}
+}
+
+func testBulkConnectBitcoinType(t *testing.T) {
 	d := setupRocksDB(t, &testBitcoinParser{
 		BitcoinParser: bitcoinTestnetParser(),
 	})

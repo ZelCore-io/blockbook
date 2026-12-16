@@ -81,6 +81,10 @@ func Test_bulkHeapGuard(t *testing.T) {
 // A heap-limit flush in the middle of a bulk sync must leave the same index
 // as a sync that only stores at Close.
 func Test_BulkConnect_BitcoinType_HeapFlush(t *testing.T) {
+	testBulkConnectBitcoinTypeHeapFlush(t)
+}
+
+func testBulkConnectBitcoinTypeHeapFlush(t *testing.T) {
 	d := setupRocksDB(t, &testBitcoinParser{
 		BitcoinParser: bitcoinTestnetParser(),
 	})

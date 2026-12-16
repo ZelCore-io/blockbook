@@ -1238,7 +1238,16 @@ func (d *RocksDB) storeBalances(wb *grocksdb.WriteBatch, abm map[string]*AddrBal
 		if ab == nil || ab.Txs <= 0 {
 			wb.DeleteCF(d.cfh[cfAddressBalance], bchain.AddressDescriptor(addrDesc))
 		} else {
+			var start time.Time
+			if ab.packed != nil && glog.V(1) {
+				start = time.Now()
+			}
 			buf = packAddrBalance(ab, buf, varBuf)
+			if ab.packed != nil && glog.V(1) {
+				p := ab.packed
+				glog.Infof("rocksdb: packed balance %s stored, entries bytes in %d, record bytes out %d, %d entries (%d from db), stats %+v, %v",
+					hex.EncodeToString([]byte(addrDesc)), len(p.raw), len(buf), p.count(), len(p.off)-1, p.stats, time.Since(start))
+			}
 			wb.PutCF(d.cfh[cfAddressBalance], bchain.AddressDescriptor(addrDesc), buf)
 		}
 	}
@@ -1333,6 +1342,13 @@ func (d *RocksDB) getBlockTxs(height uint32) ([]blockTxs, error) {
 	return bt, nil
 }
 
+// packedBalanceMinSize is the size of the stored record above which an UTXOIndexed balance is processed in its
+// packed form, without creating an object per UTXO. It is a variable so that tests can force the packed path.
+var packedBalanceMinSize = 1 << 20
+
+// packedBalanceLoads counts the balances loaded in packed form
+var packedBalanceLoads atomic.Int64
+
 // GetAddrDescBalance returns AddrBalance for given addrDesc
 func (d *RocksDB) GetAddrDescBalance(addrDesc bchain.AddressDescriptor, detail AddressBalanceDetail) (*AddrBalance, error) {
 	val, err := d.db.GetCF(d.ro, d.cfh[cfAddressBalance], addrDesc)
@@ -1345,7 +1361,38 @@ func (d *RocksDB) GetAddrDescBalance(addrDesc bchain.AddressDescriptor, detail A
 	if len(buf) < 3 {
 		return nil, nil
 	}
-	return unpackAddrBalance(buf, d.chainParser.PackedTxidLen(), detail)
+	txidLen := d.chainParser.PackedTxidLen()
+	if detail == addressBalanceDetailUTXOIndexed && len(buf) > packedBalanceMinSize {
+		if ab := unpackAddrBalancePacked(buf, txidLen); ab != nil {
+			packedBalanceLoads.Add(1)
+			return ab, nil
+		}
+		packedFallbackWarning.Do(func() {
+			glog.Warning("rocksdb: address balance record of ", len(buf), " bytes cannot be processed in packed form, loading it unpacked")
+		})
+	}
+	return unpackAddrBalance(buf, txidLen, detail)
+}
+
+var packedFallbackWarning sync.Once
+
+// unpackAddrBalancePacked reads the header like unpackAddrBalance and keeps the UTXO entries in packed form.
+// It returns nil if the entries cannot be handled in packed form. buf is not retained, the entries are copied.
+func unpackAddrBalancePacked(buf []byte, txidLen int) *AddrBalance {
+	txs, l := unpackVaruint(buf)
+	sentSat, sl := unpackBigint(buf[l:])
+	balanceSat, bl := unpackBigint(buf[l+sl:])
+	l = l + sl + bl
+	p, ok := newPackedUtxos(append([]byte(nil), buf[l:]...), txidLen)
+	if !ok {
+		return nil
+	}
+	return &AddrBalance{
+		Txs:        uint32(txs),
+		SentSat:    sentSat,
+		BalanceSat: balanceSat,
+		packed:     p,
+	}
 }
 
 // GetAddressBalance returns address balance for an address or nil if address not found

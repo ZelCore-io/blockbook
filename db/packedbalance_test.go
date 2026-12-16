@@ -375,7 +375,7 @@ func Test_packedUtxos_differential(t *testing.T) {
 	sizes := []int{0, 1, 15, 16, 17, 64, 400}
 	huge, _ := new(big.Int).SetString("98765432109876543210987654321", 10)
 	var total packedStats
-	var insertOps, highWordSpends int
+	var insertOps, highWordSpends, sortBranch, filterBranch int
 	for seed := int64(1); seed <= 5000; seed++ {
 		rnd := rand.New(rand.NewSource(seed))
 		pool := make([][]byte, 8)
@@ -466,6 +466,24 @@ func Test_packedUtxos_differential(t *testing.T) {
 			}
 		}
 		if seed%2 == 0 {
+			// classify which branch of compactForDisconnect will run, from the reference list
+			sorted := true
+			var last uint32
+			for _, u := range pp.ref.Utxos {
+				if u.Vout < 0 {
+					continue
+				}
+				if u.Height < last {
+					sorted = false
+				}
+				last = u.Height
+			}
+			switch {
+			case !sorted:
+				sortBranch++
+			case pp.packed.packed.order != nil:
+				filterBranch++
+			}
 			pp.compact()
 		}
 		p := pp.packed.packed
@@ -484,6 +502,10 @@ func Test_packedUtxos_differential(t *testing.T) {
 		total.inserts += p.stats.inserts
 	}
 	t.Logf("aggregate stats %+v, insertDisconnect ops %d, spent words past the first %d", total, insertOps, highWordSpends)
+	t.Logf("compactForDisconnect branches: sort %d, sorted with order %d", sortBranch, filterBranch)
+	if sortBranch == 0 || filterBranch == 0 {
+		t.Errorf("compactForDisconnect branches not both exercised: sort %d, sorted with order %d", sortBranch, filterBranch)
+	}
 	if total.quirkStops == 0 || total.inserts == 0 || total.notFound == 0 || total.spends == 0 || insertOps == 0 || highWordSpends == 0 {
 		t.Errorf("differential test did not exercise all paths: %+v, insertDisconnect ops %d, spent words past the first %d", total, insertOps, highWordSpends)
 	}
