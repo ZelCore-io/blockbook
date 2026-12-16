@@ -10,6 +10,9 @@ import (
 	"math/rand"
 	"strings"
 	"testing"
+
+	"github.com/linxGnu/grocksdb"
+	"github.com/trezor/blockbook/bchain"
 )
 
 const packedTestTxidLen = 32
@@ -508,5 +511,74 @@ func Test_packedUtxos_differential(t *testing.T) {
 	}
 	if total.quirkStops == 0 || total.inserts == 0 || total.notFound == 0 || total.spends == 0 || insertOps == 0 || highWordSpends == 0 {
 		t.Errorf("differential test did not exercise all paths: %+v, insertDisconnect ops %d, spent words past the first %d", total, insertOps, highWordSpends)
+	}
+}
+
+func Test_packedUtxos_liveCount(t *testing.T) {
+	pp := newPackedPair(t, append(packedTestFillers(20), packedTestUtxo(1, 0, 5), packedTestUtxo(1, 1, 5)))
+	p := pp.packed.packed
+	if got := p.liveCount(); got != 22 {
+		t.Fatalf("liveCount() = %d, want 22", got)
+	}
+	pp.spend(packedTestTxid(1), 1)
+	pp.spend(packedTestTxid(0x80), 9)
+	pp.add(packedTestUtxo(2, 0, 6))
+	pp.add(packedTestUtxo(2, 1, 6))
+	pp.spend(packedTestTxid(2), 1)
+	// 22 stored, 2 spent, 2 added, 1 of them spent
+	if got, want := p.liveCount(), 21; got != want {
+		t.Fatalf("liveCount() = %d, want %d (count() = %d)", got, want, p.count())
+	}
+}
+
+// A record that the packed form cannot reproduce byte for byte must be loaded unpacked by GetAddrDescBalance.
+func Test_GetAddrDescBalance_packedFallback(t *testing.T) {
+	d := setupRocksDB(t, &testBitcoinParser{BitcoinParser: bitcoinTestnetParser()})
+	defer closeAndDestroyRocksDB(t, d)
+	forcePackedBalances(t)
+
+	varBuf := make([]byte, maxPackedBigintBytes)
+	src := &AddrBalance{Txs: 4, SentSat: *big.NewInt(70), BalanceSat: *big.NewInt(30), Utxos: packedTestUtxos(5, nil)}
+	canonical := packAddrBalance(src, nil, varBuf)
+	// the last entry has a vout with a redundant continuation byte, which packAddrBalance would not write
+	badEntry := append(append([]byte(nil), packedTestTxid(0x77)...), 0x80, 0x05, 0x02, 0x01, 0x09)
+	nonCanonical := append(append([]byte(nil), canonical...), badEntry...)
+	keyOK, keyBad := bchain.AddressDescriptor("addr-canonical"), bchain.AddressDescriptor("addr-non-canonical")
+	wb := grocksdb.NewWriteBatch()
+	defer wb.Destroy()
+	wb.PutCF(d.cfh[cfAddressBalance], keyOK, canonical)
+	wb.PutCF(d.cfh[cfAddressBalance], keyBad, nonCanonical)
+	if err := d.WriteBatch(wb); err != nil {
+		t.Fatal(err)
+	}
+
+	before := packedBalanceLoads.Load()
+	ab, err := d.GetAddrDescBalance(keyOK, addressBalanceDetailUTXOIndexed)
+	if err != nil || ab == nil {
+		t.Fatalf("GetAddrDescBalance(canonical) = %v, %v", ab, err)
+	}
+	if ab.packed == nil || len(ab.Utxos) != 0 {
+		t.Errorf("canonical record was not loaded in packed form: packed %v, %d utxos", ab.packed != nil, len(ab.Utxos))
+	}
+	if got := packedBalanceLoads.Load(); got != before+1 {
+		t.Errorf("packedBalanceLoads = %d, want %d", got, before+1)
+	}
+
+	before = packedBalanceLoads.Load()
+	ab, err = d.GetAddrDescBalance(keyBad, addressBalanceDetailUTXOIndexed)
+	if err != nil || ab == nil {
+		t.Fatalf("GetAddrDescBalance(non-canonical) = %v, %v", ab, err)
+	}
+	if ab.packed != nil {
+		t.Error("non-canonical record was loaded in packed form")
+	}
+	if len(ab.Utxos) != 6 {
+		t.Fatalf("got %d utxos, want 6", len(ab.Utxos))
+	}
+	if u := ab.Utxos[5]; u.Vout != 5 || u.Height != 2 || u.ValueSat.Int64() != 9 || !bytes.Equal(u.BtxID, packedTestTxid(0x77)) {
+		t.Errorf("last utxo = %+v", u)
+	}
+	if got := packedBalanceLoads.Load(); got != before {
+		t.Errorf("packedBalanceLoads changed from %d to %d on the fallback", before, got)
 	}
 }

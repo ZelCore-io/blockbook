@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"math"
+	"math/bits"
 	"sort"
 
 	vlq "github.com/bsm/go-vlq"
@@ -107,6 +108,20 @@ func newPackedUtxos(body []byte, txidLen int) (p *packedUtxos, ok bool) {
 // count returns the number of entries, stored and added, live and spent
 func (p *packedUtxos) count() int {
 	return len(p.off) - 1 + len(p.extra)
+}
+
+// liveCount returns the number of entries that are not spent, which is the number of entries of the stored record
+func (p *packedUtxos) liveCount() int {
+	n := p.stored()
+	for _, w := range p.spent {
+		n -= bits.OnesCount64(w)
+	}
+	for i := range p.extra {
+		if p.extra[i].Vout >= 0 {
+			n++
+		}
+	}
+	return n
 }
 
 func (p *packedUtxos) isSpent(i int) bool {

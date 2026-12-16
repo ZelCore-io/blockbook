@@ -1245,8 +1245,8 @@ func (d *RocksDB) storeBalances(wb *grocksdb.WriteBatch, abm map[string]*AddrBal
 			buf = packAddrBalance(ab, buf, varBuf)
 			if ab.packed != nil && glog.V(1) {
 				p := ab.packed
-				glog.Infof("rocksdb: packed balance %s stored, entries bytes in %d, record bytes out %d, %d entries (%d from db), stats %+v, %v",
-					hex.EncodeToString([]byte(addrDesc)), len(p.raw), len(buf), p.count(), len(p.off)-1, p.stats, time.Since(start))
+				glog.Infof("rocksdb: packed balance %s stored, entries bytes in %d, record bytes out %d, %d live entries (%d loaded from db), stats %+v, %v",
+					hex.EncodeToString([]byte(addrDesc)), len(p.raw), len(buf), p.liveCount(), p.stored(), p.stats, time.Since(start))
 			}
 			wb.PutCF(d.cfh[cfAddressBalance], bchain.AddressDescriptor(addrDesc), buf)
 		}
