@@ -856,6 +856,8 @@ type AddrBalance struct {
 	BalanceSat big.Int
 	Utxos      []Utxo
 	utxosMap   map[string]int
+	// packed, if not nil, holds the utxos of a very large record in packed form, Utxos and utxosMap are then empty
+	packed *packedUtxos
 }
 
 // ReceivedSat computes received amount from total balance and sent amount
@@ -1546,6 +1548,9 @@ func unpackAddrBalance(buf []byte, txidUnpackedLen int, detail AddressBalanceDet
 }
 
 func packAddrBalance(ab *AddrBalance, buf, varBuf []byte) []byte {
+	if ab.packed != nil {
+		return ab.packed.appendPacked(ab, buf, varBuf)
+	}
 	buf = buf[:0]
 	l := packVaruint(uint(ab.Txs), varBuf)
 	buf = append(buf, varBuf[:l]...)
