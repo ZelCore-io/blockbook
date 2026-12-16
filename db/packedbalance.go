@@ -27,7 +27,7 @@ type packedUtxos struct {
 	order []uint32
 	// mapOn mirrors a non-empty AddrBalance.utxosMap, which decides how the unpacked path looks up a spent utxo
 	mapOn bool
-	// idx answers firstIndex once lookups linear lookups were made, it is dropped when positions shift
+	// idx answers firstIndex after packedIndexAfterLookups linear lookups; it is dropped when positions shift
 	idx     *packedTxidIndex
 	lookups int
 	stats   packedStats
