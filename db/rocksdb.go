@@ -2234,7 +2234,8 @@ func (d *RocksDB) storeBalancesDisconnect(wb *grocksdb.WriteBatch, balances map[
 
 }
 
-// compactForDisconnect removes the utxos marked as spent and sorts the rest by height
+// compactForDisconnect removes the utxos marked as spent and sorts the rest by height. It must be the last operation
+// before the balance is stored, a packed balance does not maintain its lookup state after it.
 func (ab *AddrBalance) compactForDisconnect() {
 	if ab.packed != nil {
 		ab.packed.compactForDisconnect()

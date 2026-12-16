@@ -27,7 +27,79 @@ type packedUtxos struct {
 	order []uint32
 	// mapOn mirrors a non-empty AddrBalance.utxosMap, which decides how the unpacked path looks up a spent utxo
 	mapOn bool
-	stats packedStats
+	// idx answers firstIndex once lookups linear lookups were made, it is dropped when positions shift
+	idx     *packedTxidIndex
+	lookups int
+	stats   packedStats
+}
+
+// packedIndexAfterLookups is the number of linear firstIndex lookups on one balance after which its txid index is
+// built
+var packedIndexAfterLookups = 32
+
+// packedTxidIndex maps a txid prefix to the first list position with that prefix. The built part is two parallel
+// slices sorted by prefix (12 bytes per distinct prefix, about 230 MiB for 20M distinct txids, a map would take
+// about 40 bytes), prefixes first appended after the build go to the small added map.
+type packedTxidIndex struct {
+	prefixes []uint64
+	pos      []uint32
+	added    map[uint64]uint32
+}
+
+func (x *packedTxidIndex) Len() int { return len(x.prefixes) }
+func (x *packedTxidIndex) Less(i, j int) bool {
+	return x.prefixes[i] < x.prefixes[j] || x.prefixes[i] == x.prefixes[j] && x.pos[i] < x.pos[j]
+}
+func (x *packedTxidIndex) Swap(i, j int) {
+	x.prefixes[i], x.prefixes[j] = x.prefixes[j], x.prefixes[i]
+	x.pos[i], x.pos[j] = x.pos[j], x.pos[i]
+}
+
+func (x *packedTxidIndex) get(prefix uint64) (int, bool) {
+	if i := sort.Search(len(x.prefixes), func(i int) bool { return x.prefixes[i] >= prefix }); i < len(x.prefixes) && x.prefixes[i] == prefix {
+		return int(x.pos[i]), true
+	}
+	k, ok := x.added[prefix]
+	return int(k), ok
+}
+
+// buildIndex indexes the first position of every txid prefix in the list. Entries of one tx are usually adjacent,
+// so only the positions where the prefix changes are collected, counted first to allocate them once.
+func (p *packedUtxos) buildIndex() {
+	l := p.listLen()
+	runs := 0
+	var last uint64
+	for k := 0; k < l; k++ {
+		if pr := txidPrefix(p.txid(p.id(k))); k == 0 || pr != last {
+			runs++
+			last = pr
+		}
+	}
+	x := &packedTxidIndex{prefixes: make([]uint64, 0, runs), pos: make([]uint32, 0, runs), added: make(map[uint64]uint32)}
+	for k := 0; k < l; k++ {
+		if pr := txidPrefix(p.txid(p.id(k))); k == 0 || pr != last {
+			x.prefixes = append(x.prefixes, pr)
+			x.pos = append(x.pos, uint32(k))
+			last = pr
+		}
+	}
+	sort.Sort(x)
+	j := 0
+	for i := range x.prefixes {
+		if j == 0 || x.prefixes[j-1] != x.prefixes[i] {
+			x.prefixes[j], x.pos[j] = x.prefixes[i], x.pos[i]
+			j++
+		}
+	}
+	x.prefixes, x.pos = x.prefixes[:j], x.pos[:j]
+	p.idx = x
+	p.stats.indexes++
+}
+
+// dropIndex is called when list positions shift, the index is rebuilt after further lookups
+func (p *packedUtxos) dropIndex() {
+	p.idx = nil
+	p.lookups = 0
 }
 
 type packedStats struct {
@@ -36,6 +108,7 @@ type packedStats struct {
 	notFound   int // spends of a utxo that was not found, including quirkStops
 	quirkStops int // spends not found because the indexed lookup stopped at another tx with the same vout
 	inserts    int // disconnect inserts in the middle of the list
+	indexes    int // txid indexes built
 }
 
 // canonicalVaruint returns the length of the varuint at the start of b, or 0 if b does not start with a varuint
@@ -209,8 +282,27 @@ func (p *packedUtxos) txidEqual(id int, txid []byte, prefix uint64) bool {
 // firstIndex returns the first position of txid in the list, spent entries included, or -1. It is the value
 // utxosMap holds for txid while the map is in use.
 func (p *packedUtxos) firstIndex(txid []byte, prefix uint64) int {
+	start := 0
+	if p.idx == nil {
+		p.lookups++
+		if p.lookups > packedIndexAfterLookups {
+			p.buildIndex()
+		}
+	}
+	if p.idx != nil {
+		f, ok := p.idx.get(prefix)
+		if !ok {
+			// every position of txid has its prefix
+			return -1
+		}
+		if p.txidEqual(p.id(f), txid, prefix) {
+			return f
+		}
+		// another txid with the same prefix comes first, txid cannot be before it
+		start = f + 1
+	}
 	l := p.listLen()
-	for k := 0; k < l; k++ {
+	for k := start; k < l; k++ {
 		if p.txidEqual(p.id(k), txid, prefix) {
 			return k
 		}
@@ -224,6 +316,12 @@ func (p *packedUtxos) add(u *Utxo) {
 	p.extra = append(p.extra, *u)
 	if p.order != nil {
 		p.order = append(p.order, uint32(id))
+	}
+	if p.idx != nil {
+		pr := txidPrefix(u.BtxID)
+		if _, ok := p.idx.get(pr); !ok {
+			p.idx.added[pr] = uint32(p.listLen() - 1)
+		}
 	}
 	p.mapOn = p.listLen() >= 16
 	p.stats.appends++
@@ -285,6 +383,7 @@ func (p *packedUtxos) insertDisconnect(u *Utxo) {
 }
 
 func (p *packedUtxos) insertAt(k int, u *Utxo) {
+	p.dropIndex()
 	if p.order == nil {
 		c := p.count()
 		p.order = make([]uint32, c, c+c/16+16)
@@ -314,6 +413,7 @@ func (s *packedHeightOrder) Swap(i, j int) {
 // compactForDisconnect drops the spent entries and stable sorts the rest by height, like storeBalancesDisconnect
 // does with the unpacked list. The balance is only stored afterwards, the lookup state is not maintained.
 func (p *packedUtxos) compactForDisconnect() {
+	p.dropIndex()
 	l := p.listLen()
 	sorted := true
 	var last uint32

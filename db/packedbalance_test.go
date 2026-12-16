@@ -374,7 +374,23 @@ func Test_packedUtxos_spentWordBoundary(t *testing.T) {
 	pp.bytesEqual()
 }
 
+// setPackedIndexAfterLookups sets packedIndexAfterLookups for the rest of the test
+func setPackedIndexAfterLookups(t *testing.T, v int) {
+	old := packedIndexAfterLookups
+	packedIndexAfterLookups = v
+	t.Cleanup(func() { packedIndexAfterLookups = old })
+}
+
 func Test_packedUtxos_differential(t *testing.T) {
+	t.Run("linear", func(t *testing.T) { packedDifferential(t, false) })
+	// the txid index answers every lookup from the first one on
+	t.Run("indexed", func(t *testing.T) {
+		setPackedIndexAfterLookups(t, 0)
+		packedDifferential(t, true)
+	})
+}
+
+func packedDifferential(t *testing.T, indexed bool) {
 	sizes := []int{0, 1, 15, 16, 17, 64, 400}
 	huge, _ := new(big.Int).SetString("98765432109876543210987654321", 10)
 	var total packedStats
@@ -503,6 +519,7 @@ func Test_packedUtxos_differential(t *testing.T) {
 		total.notFound += p.stats.notFound
 		total.quirkStops += p.stats.quirkStops
 		total.inserts += p.stats.inserts
+		total.indexes += p.stats.indexes
 	}
 	t.Logf("aggregate stats %+v, insertDisconnect ops %d, spent words past the first %d", total, insertOps, highWordSpends)
 	t.Logf("compactForDisconnect branches: sort %d, sorted with order %d", sortBranch, filterBranch)
@@ -512,6 +529,61 @@ func Test_packedUtxos_differential(t *testing.T) {
 	if total.quirkStops == 0 || total.inserts == 0 || total.notFound == 0 || total.spends == 0 || insertOps == 0 || highWordSpends == 0 {
 		t.Errorf("differential test did not exercise all paths: %+v, insertDisconnect ops %d, spent words past the first %d", total, insertOps, highWordSpends)
 	}
+	if indexed && total.indexes == 0 {
+		t.Errorf("the txid index was never built")
+	}
+}
+
+func Test_packedUtxos_indexPrefixCollision(t *testing.T) {
+	setPackedIndexAfterLookups(t, 0)
+	// A, B and C differ only after the 8-byte prefix, D has a prefix of its own
+	A, B, C, D := packedTestTxid(1), packedTestTxid(1), packedTestTxid(1), packedTestTxid(2)
+	B[20], C[20] = 1, 2
+	if txidPrefix(A) != txidPrefix(B) || txidPrefix(A) != txidPrefix(C) || bytes.Equal(A, B) {
+		t.Fatal("test txids do not collide")
+	}
+	u := func(txid []byte, vout int32, height uint32) Utxo {
+		return Utxo{BtxID: txid, Vout: vout, Height: height, ValueSat: *big.NewInt(int64(vout) + 1)}
+	}
+	layout := append(packedTestFillers(16), u(A, 0, 200), u(B, 0, 201), u(B, 1, 202), u(A, 1, 203))
+	pp := newPackedPair(t, layout)
+	p := pp.packed.packed
+	// B is found past A, which holds the indexed position of the shared prefix
+	if !pp.spend(B, 1) {
+		t.Error("B:1 not found")
+	}
+	if p.idx == nil {
+		t.Fatal("index not built")
+	}
+	if pp.spend(C, 0) {
+		t.Error("C:0 found before it was added")
+	}
+	if pp.spend(D, 0) {
+		t.Error("D:0 found before it was added")
+	}
+	// C keeps the indexed position of A, D gets a position of its own after the build
+	pp.add(u(C, 0, 210))
+	pp.add(u(D, 0, 211))
+	if _, ok := p.idx.added[txidPrefix(C)]; ok {
+		t.Error("an appended prefix that was already indexed was added again")
+	}
+	if !pp.spend(C, 0) || !pp.spend(D, 0) || !pp.spend(A, 1) || !pp.spend(B, 0) {
+		t.Error("an appended or stored utxo was not found")
+	}
+	// a mid-list insert shifts positions and drops the index, the next lookup builds it again
+	pp.insert(u(A, 0, 200))
+	if p.idx != nil {
+		t.Error("index kept after a mid-list insert")
+	}
+	// an append turns the utxo index back on, so the spends look up the first position again
+	pp.add(u(D, 1, 212))
+	pp.spend(A, 0)
+	pp.spend(B, 1)
+	pp.spend(D, 1)
+	if p.stats.indexes != 2 {
+		t.Errorf("index built %d times, want 2", p.stats.indexes)
+	}
+	pp.bytesEqual()
 }
 
 func Test_packedUtxos_liveCount(t *testing.T) {

@@ -366,6 +366,35 @@ func Test_packedBalance_hugeRecord(t *testing.T) {
 			len(p.off), cap(p.off), mib(4*(cap(p.off)-len(p.off))), 100*float64(4*(cap(p.off)-len(p.off)))/float64(len(rec)))
 	})
 
+	// a consolidation: 10,000 spends spread over the list in one block, the txid index is built after
+	// packedIndexAfterLookups linear lookups and answers the rest
+	t.Run("packed/spend10k", func(t *testing.T) {
+		const spends = 10000
+		m := newPerfMeter(t, "packed")
+		var ab *AddrBalance
+		m.phase("load", func() { ab = perfLoad(rec, true) })
+		var removed map[int]bool
+		m.phase("10000 spends", func() { removed, _ = perfConnectOps(ab, n, 0, spends, 1) })
+		var out []byte
+		varBuf := make([]byte, maxPackedBigintBytes)
+		m.phase("packAddrBalance", func() { out = packAddrBalance(ab, nil, varBuf) })
+		wall, peakInuse, _ := m.stop()
+		h := sha256.New()
+		perfExpected(h, n, removed, nil, nil, nil)
+		if got := sha256.Sum256(out); !bytes.Equal(h.Sum(nil), got[:]) {
+			t.Error("the stored record differs from the expected one")
+		}
+		p := ab.packed
+		if p.idx == nil || p.stats.indexes != 1 {
+			t.Fatalf("txid index built %d times", p.stats.indexes)
+		}
+		t.Logf("RESULT spend10k: %d spends over %d entries: wall %v (load, spends and pack), peak heapInuse %.1f MiB over the %.1f MiB before; index %d prefixes, %.1f MiB",
+			spends, n, wall.Round(time.Millisecond), mib(peakInuse-m.baseInuse), mib(m.baseInuse), len(p.idx.prefixes), mib(12*len(p.idx.prefixes)))
+		if wall >= perfMaxWall {
+			t.Errorf("wall time %v, limit %v", wall, perfMaxWall)
+		}
+	})
+
 	if oldEntries > 0 {
 		old := rec
 		if oldEntries != n {
