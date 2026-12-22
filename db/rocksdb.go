@@ -8,6 +8,7 @@ import (
 	"math/big"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"sync"
@@ -23,7 +24,7 @@ import (
 	"github.com/trezor/blockbook/common"
 )
 
-const dbVersion = 7
+const dbVersion = 8
 
 const packedHeightBytes = 4
 const maxAddrDescLen = 1024
@@ -78,7 +79,7 @@ func RepairRocksDB(name string, resetInconsistent bool) error {
 	// MANIFEST is exactly what --repair must fix, so a failure here must not neuter the
 	// tool: disable drop-detection and continue. The DbState gate below remains the
 	// safety backstop.
-	beforeCFs, listErr := repairListColumnFamilies(name)
+	beforeCFs, listErr := listColumnFamilies(name)
 	if listErr != nil {
 		glog.Warningf("rocksdb: cannot list column families before repair, drop-detection disabled: %v", listErr)
 		beforeCFs = nil
@@ -96,7 +97,7 @@ func RepairRocksDB(name string, resetInconsistent bool) error {
 	glog.Infof("rocksdb: physical repair completed, took %v", time.Since(start))
 
 	// A repaired DB that cannot be listed genuinely failed.
-	afterCFs, err := repairListColumnFamilies(name)
+	afterCFs, err := listColumnFamilies(name)
 	if err != nil {
 		return errors.Annotatef(err, "listing column families after repair of %s", name)
 	}
@@ -224,12 +225,12 @@ func checkAndResetStateAfterRepair(name string, cfNames, dropped []string, reset
 	return nil
 }
 
-// repairListColumnFamilies lists the column families of the database at name, owning and
-// freeing its Options.
-func repairListColumnFamilies(name string) ([]string, error) {
+// listColumnFamilies returns the column families recorded in the MANIFEST of the database
+// at path without opening it. The Options it requires are C-allocated, so they are freed here.
+func listColumnFamilies(path string) ([]string, error) {
 	opts := grocksdb.NewDefaultOptions()
 	defer opts.Destroy()
-	return grocksdb.ListColumnFamilies(opts, name)
+	return grocksdb.ListColumnFamilies(opts, path)
 }
 
 // missingColumnFamilies returns the column families present in before but not in after.
@@ -325,6 +326,7 @@ type RocksDB struct {
 	// lastAddrContractsCacheStore is only read/written from the block-connect goroutine.
 	lastAddrContractsCacheStore time.Time
 	setBlockTimesWG             sync.WaitGroup
+	immatureCoinbase            immatureCoinbase
 }
 
 const (
@@ -348,9 +350,6 @@ const (
 	cfFunctionSignatures
 	cfBlockInternalDataErrors
 
-	// TODO move to common section
-	cfAddressAliases
-
 	// cfErcProtocols stores per-protocol detection records keyed by contract;
 	// decoupled from cfContracts so API writes never collide with sync.
 	cfErcProtocols
@@ -362,7 +361,9 @@ var cfBaseNames = []string{"default", "height", "addresses", "blockTxs", "transa
 
 // type specific columns
 var cfNamesBitcoinType = []string{"addressBalance", "txAddresses", "blockFilter"}
-var cfNamesEthereumType = []string{"addressContracts", "internalData", "contracts", "functionSignatures", "blockInternalDataErrors", "addressAliases", "ercProtocols"}
+var cfNamesEthereumType = []string{"addressContracts", "internalData", "contracts", "functionSignatures", "blockInternalDataErrors", "ercProtocols"}
+
+const cfAddressAliasesName = "addressAliases"
 
 func openDB(path string, c *grocksdb.Cache, openFiles int) (*grocksdb.DB, []*grocksdb.ColumnFamilyHandle, error) {
 	// opts with bloom filter
@@ -377,7 +378,14 @@ func openDB(path string, c *grocksdb.Cache, openFiles int) (*grocksdb.DB, []*gro
 	for i := 0; i < count; i++ {
 		cfOptions = append(cfOptions, opts)
 	}
-	db, cfh, err := grocksdb.OpenDbColumnFamilies(opts, path, cfNames, cfOptions)
+	// RocksDB requires every existing column family at open. addressAliases exists before the v8 migration,
+	// or on a v8 database after an older binary recreated it.
+	names := cfNames
+	if existing, err := listColumnFamilies(path); err == nil && slices.Contains(existing, cfAddressAliasesName) {
+		names = append(slices.Clone(cfNames), cfAddressAliasesName)
+		cfOptions = append(cfOptions, opts)
+	}
+	db, cfh, err := grocksdb.OpenDbColumnFamilies(opts, path, names, cfOptions)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -683,6 +691,7 @@ func (d *RocksDB) ConnectBlock(block *bchain.Block) error {
 		return err
 	}
 	addresses := make(addressesMap)
+	var coinbase *TxAddresses
 	if chainType == bchain.ChainBitcoinType {
 		txAddressesMap := make(map[string]*TxAddresses)
 		balances := make(map[string]*AddrBalance)
@@ -695,6 +704,15 @@ func (d *RocksDB) ConnectBlock(block *bchain.Block) error {
 		}
 		if err := d.processAddressesBitcoinType(block, addresses, txAddressesMap, balances, gf); err != nil {
 			return err
+		}
+		// the coinbase is normally the first tx, test fixtures place it anywhere
+		for i := range block.Txs {
+			if len(block.Txs[i].Vin) == 1 && block.Txs[i].Vin[0].Coinbase != "" {
+				if btxID, err := d.chainParser.PackTxid(block.Txs[i].Txid); err == nil {
+					coinbase = txAddressesMap[string(btxID)]
+				}
+				break
+			}
 		}
 		if d.metrics != nil {
 			tipTxs = uint64(len(block.Txs))
@@ -753,6 +771,9 @@ func (d *RocksDB) ConnectBlock(block *bchain.Block) error {
 	}
 	if err := d.WriteBatch(wb); err != nil {
 		return err
+	}
+	if chainType == bchain.ChainBitcoinType {
+		d.connectImmatureCoinbase(block.Height, coinbase)
 	}
 	if chainType == bchain.ChainEthereumType {
 		d.storeAddrContractsCacheIfDue()
@@ -1971,41 +1992,6 @@ func (d *RocksDB) writeHeight(wb *grocksdb.WriteBatch, height uint32, bi *BlockI
 	return nil
 }
 
-// address alias support
-var cachedAddressAliasRecords = newAddressAliasLRU(cachedAddressAliasRecordsLRUMaxSize)
-
-func (d *RocksDB) GetAddressAlias(address string) string {
-	if formatted, ok := cachedAddressAliasRecords.get(address); ok {
-		return formatted
-	}
-	val, err := d.db.GetCF(d.ro, d.cfh[cfAddressAliases], []byte(address))
-	if err != nil {
-		glog.Errorf("GetAddressAlias %v error %v", address, err)
-		return ""
-	}
-	defer val.Free()
-	name := val.Data()
-	if len(name) == 0 {
-		return ""
-	}
-	formatted := d.chainParser.FormatAddressAlias(address, string(name))
-	cachedAddressAliasRecords.add(address, formatted)
-	return formatted
-}
-
-func (d *RocksDB) storeAddressAliasRecords(wb *grocksdb.WriteBatch, records []bchain.AddressAliasRecord) error {
-	if d.chainParser.UseAddressAliases() {
-		for i := range records {
-			r := &records[i]
-			if len(r.Name) > 0 {
-				wb.PutCF(d.cfh[cfAddressAliases], []byte(r.Address), []byte(r.Name))
-				cachedAddressAliasRecords.add(r.Address, d.chainParser.FormatAddressAlias(r.Address, r.Name))
-			}
-		}
-	}
-	return nil
-}
-
 // Disconnect blocks
 
 func (d *RocksDB) disconnectTxAddressesInputs(wb *grocksdb.WriteBatch, btxID []byte, inputs []outpoint, txa *TxAddresses, txAddressesToUpdate map[string]*TxAddresses,
@@ -2220,6 +2206,7 @@ func (d *RocksDB) DisconnectBlockRangeBitcoinType(lower uint32, higher uint32) e
 		}
 	}
 	d.is.RemoveLastBlockTimes(int(higher-lower) + 1)
+	d.invalidateImmatureCoinbase()
 	glog.Infof("rocksdb: blocks %d-%d disconnected", lower, higher)
 	return nil
 }
@@ -2480,10 +2467,30 @@ func (d *RocksDB) migrateVersion6To7(sc, nc *common.InternalStateColumn) error {
 	return nil
 }
 
+// ensureV8Schema drops the addressAliases column family, obsolete since v8, if the database still has it.
+func (d *RocksDB) ensureV8Schema() error {
+	for i, h := range d.cfh {
+		if h.Name() != cfAddressAliasesName {
+			continue
+		}
+		if err := d.db.DropColumnFamily(h); err != nil {
+			return errors.Annotate(err, "drop addressAliases column family")
+		}
+		h.Destroy()
+		d.cfh = slices.Delete(d.cfh, i, i+1)
+		glog.Info("rocksdb: dropped obsolete addressAliases column family")
+		break
+	}
+	return nil
+}
+
 func (d *RocksDB) checkColumns(is *common.InternalState) ([]common.InternalStateColumn, error) {
 	// make sure that column stats match the columns
 	sc := is.DbColumns
 	nc := make([]common.InternalStateColumn, len(cfNames))
+	if err := d.ensureV8Schema(); err != nil {
+		return nil, err
+	}
 	for i := 0; i < len(nc); i++ {
 		nc[i].Name = cfNames[i]
 		nc[i].Version = dbVersion
@@ -2496,12 +2503,12 @@ func (d *RocksDB) checkColumns(is *common.InternalState) ([]common.InternalState
 						if err != nil {
 							return nil, err
 						}
-					} else if sc[j].Version == 6 && dbVersion == 7 {
-						err := d.migrateVersion6To7(&sc[j], &nc[i])
-						if err != nil {
+					} else if sc[j].Version == 6 && dbVersion == 8 {
+						if err := d.migrateVersion6To7(&sc[j], &nc[i]); err != nil {
 							return nil, err
 						}
-					} else {
+					} else if sc[j].Version != 7 || dbVersion != 8 {
+						// v7 to v8 changes no column format
 						return nil, errors.Errorf("DB version %v of column '%v' does not match the required version %v. DB is not compatible.", sc[j].Version, sc[j].Name, dbVersion)
 					}
 				}

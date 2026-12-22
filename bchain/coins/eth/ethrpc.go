@@ -99,26 +99,19 @@ type Configuration struct {
 	AddressContractsCacheMaxBytes     int64  `json:"address_contracts_cache_max_bytes,omitempty"`
 	AddressContractsCacheBulkMaxBytes int64  `json:"address_contracts_cache_bulk_max_bytes,omitempty"`
 	AddressAliases                    bool   `json:"address_aliases,omitempty"`
-	// EnableEnsReverseAliases opts a chain into ENS reverse aliasing (address->name
-	// labels), which is off by default; see the warning on getEnsRecord. Contract/
-	// token-name aliases and forward ResolveENS are unaffected either way.
-	// Labels are only recorded as blocks are synced and there is no backfill, so enabling
-	// this later covers new blocks only - names registered while it was off stay unlabeled
-	// until the chain is reindexed.
-	EnableEnsReverseAliases         bool   `json:"enable_ens_reverse_aliases,omitempty"`
-	MempoolTxTimeoutHours           int    `json:"mempoolTxTimeoutHours"`
-	MempoolTxTimeout                string `json:"mempoolTxTimeout,omitempty"`
-	AlternativePendingTxWindow      string `json:"alternativePendingTxWindow,omitempty"`
-	AlternativeMempoolTxTimeout     string `json:"alternativeMempoolTxTimeout,omitempty"`
-	AlternativeMissingTxTimeout     string `json:"alternativeMissingTxTimeout,omitempty"`
-	QueryBackendOnMempoolResync     bool   `json:"queryBackendOnMempoolResync"`
-	ProcessInternalTransactions     bool   `json:"processInternalTransactions"`
-	ProcessZeroInternalTransactions bool   `json:"processZeroInternalTransactions"`
-	ConsensusNodeVersionURL         string `json:"consensusNodeVersion"`
-	DisableMempoolSync              bool   `json:"disableMempoolSync,omitempty"`
-	Eip1559Fees                     bool   `json:"eip1559Fees,omitempty"`
-	AlternativeEstimateFee          string `json:"alternative_estimate_fee,omitempty"`
-	AlternativeEstimateFeeParams    string `json:"alternative_estimate_fee_params,omitempty"`
+	MempoolTxTimeoutHours             int    `json:"mempoolTxTimeoutHours"`
+	MempoolTxTimeout                  string `json:"mempoolTxTimeout,omitempty"`
+	AlternativePendingTxWindow        string `json:"alternativePendingTxWindow,omitempty"`
+	AlternativeMempoolTxTimeout       string `json:"alternativeMempoolTxTimeout,omitempty"`
+	AlternativeMissingTxTimeout       string `json:"alternativeMissingTxTimeout,omitempty"`
+	QueryBackendOnMempoolResync       bool   `json:"queryBackendOnMempoolResync"`
+	ProcessInternalTransactions       bool   `json:"processInternalTransactions"`
+	ProcessZeroInternalTransactions   bool   `json:"processZeroInternalTransactions"`
+	ConsensusNodeVersionURL           string `json:"consensusNodeVersion"`
+	DisableMempoolSync                bool   `json:"disableMempoolSync,omitempty"`
+	Eip1559Fees                       bool   `json:"eip1559Fees,omitempty"`
+	AlternativeEstimateFee            string `json:"alternative_estimate_fee,omitempty"`
+	AlternativeEstimateFeeParams      string `json:"alternative_estimate_fee_params,omitempty"`
 	// AverageBlockTimeMs is the chain's nominal block cadence in ms;
 	// required for EVM coins (translates duration settings to block counts).
 	AverageBlockTimeMs int `json:"averageBlockTimeMs,omitempty"`
@@ -201,7 +194,7 @@ func (c *Configuration) AlternativeMissingTxTimeoutDuration() (time.Duration, er
 // address index while the cache keeps serving its body as pending, and nothing reconciles the two. Only
 // an explicit mempoolTxTimeout can invert the pair, which is why that is rejected rather than warned
 // about. Equal timeouts are not inverted: every cache write restamps the wrapped mempool entry
-// (AddOrRefreshTransactionInMempool), so the cache entry is never the younger one.
+// (AddOrRefreshPrivateTransactionInMempool), so the cache entry is never the younger one.
 func mempoolRetentionInverted(alternativeTimeout, mempoolTimeout time.Duration) bool {
 	return alternativeTimeout > mempoolTimeout
 }
@@ -224,12 +217,11 @@ func (c *Configuration) AverageBlockTimeDuration() (time.Duration, error) {
 // ApplyToParser copies every config-derived field onto p. Coin packages that build their own
 // EthereumParser instead of reusing the one NewEthereumRPC configured (Tron) call this as well,
 // so a new config-derived parser field is added in one place rather than in each constructor -
-// forgetting one there is silent, and previously dropped disable_ens_aliases on Tron.
-// Fields a coin owns (EnsSuffix, AmountDecimalPoint, the address format funcs) are left alone.
+// forgetting one there is silent.
+// Fields a coin owns (AmountDecimalPoint, the address format funcs) are left alone.
 func (c *Configuration) ApplyToParser(p *EthereumParser) {
 	p.BlockAddressesToKeep = c.BlockAddressesToKeep
 	p.AddressAliases = c.AddressAliases
-	p.EnableEnsReverseAliases = c.EnableEnsReverseAliases
 	p.HotAddressMinContracts = c.HotAddressMinContracts
 	p.HotAddressLRUCacheSize = c.HotAddressLRUCacheSize
 	p.HotAddressMinHits = c.HotAddressMinHits
@@ -873,7 +865,7 @@ func (b *EthereumRPC) InitializeMempool(addrDescForOutpoint bchain.AddrDescForOu
 		if err == nil {
 			break
 		}
-		glog.Error("GetMempoolTransaction ", err)
+		glog.Warning("GetMempoolTransaction ", err)
 		time.Sleep(time.Second * 5)
 	}
 
@@ -1557,11 +1549,10 @@ func (b *EthereumRPC) GetBlockRawByHashOrHeight(hash string, height uint32, full
 	return b.getBlockRaw(hash, height, fullTxs)
 }
 
-func (b *EthereumRPC) processEventsForBlock(blockNumber string) (map[string][]*bchain.RpcLog, []bchain.AddressAliasRecord, error) {
+func (b *EthereumRPC) processEventsForBlock(blockNumber string) (map[string][]*bchain.RpcLog, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), b.Timeout)
 	defer cancel()
 	var logs []rpcLogWithTxHash
-	var ensRecords []bchain.AddressAliasRecord
 	var method = "eth_getLogs"
 	var err error
 	defer func(s time.Time) { b.observeSyncRPCLatency(method, s, err) }(time.Now())
@@ -1574,23 +1565,16 @@ func (b *EthereumRPC) processEventsForBlock(blockNumber string) (map[string][]*b
 		// juju's Annotatef has no Unwrap; keep the sentinel bare so getBlockChain's
 		// end-of-chain exit and retry accounting still see ErrBlockNotFound.
 		if stdErrors.Is(err, bchain.ErrBlockNotFound) {
-			return nil, nil, err
+			return nil, err
 		}
-		return nil, nil, errors.Annotatef(err, "%s blockNumber %v", method, blockNumber)
+		return nil, errors.Annotatef(err, "%s blockNumber %v", method, blockNumber)
 	}
 	r := make(map[string][]*bchain.RpcLog)
-	recordEns := b.Parser.UseEnsReverseAliases()
 	for i := range logs {
 		l := &logs[i]
 		r[l.Hash] = append(r[l.Hash], &l.RpcLog)
-		if recordEns {
-			ens := getEnsRecord(l)
-			if ens != nil {
-				ensRecords = append(ensRecords, *ens)
-			}
-		}
 	}
-	return r, ensRecords, nil
+	return r, nil
 }
 
 type rpcCallTrace struct {
@@ -1792,11 +1776,10 @@ func (b *EthereumRPC) getInternalDataForBlock(ctx context.Context, blockHash str
 	return data, contracts, nil
 }
 
-// blockAuxData is what GetBlock needs beyond the block body: logs (with ENS records) and
-// internal transfers. internalErr is stored with the block instead of failing it.
+// blockAuxData is what GetBlock needs beyond the block body: logs and internal transfers.
+// internalErr is stored with the block instead of failing it.
 type blockAuxData struct {
 	logs         map[string][]*bchain.RpcLog
-	ens          []bchain.AddressAliasRecord
 	internalData []bchain.EthereumInternalData
 	contracts    []bchain.ContractInfo
 	internalErr  error
@@ -1809,7 +1792,6 @@ func (b *EthereumRPC) getBlockAuxData(head *rpcHeader, height uint32, transactio
 	defer cancelInternal()
 	type logsResult struct {
 		logs map[string][]*bchain.RpcLog
-		ens  []bchain.AddressAliasRecord
 		err  error
 	}
 	type internalResult struct {
@@ -1821,7 +1803,7 @@ func (b *EthereumRPC) getBlockAuxData(head *rpcHeader, height uint32, transactio
 	logsCh := make(chan logsResult, 1)
 	internalCh := make(chan internalResult, 1)
 	go func() {
-		// processEventsForBlock/getEnsRecord parse attacker-controlled on-chain log data and
+		// processEventsForBlock parses attacker-controlled on-chain log data and
 		// nothing above this goroutine recovers, so a panic here would crash-loop the process
 		// on an uncommitted block. Turn it into an error the sync loop can handle.
 		defer func() {
@@ -1831,8 +1813,8 @@ func (b *EthereumRPC) getBlockAuxData(head *rpcHeader, height uint32, transactio
 				logsCh <- logsResult{err: fmt.Errorf("recovered from panic in processEventsForBlock: %v", r)}
 			}
 		}()
-		logs, ens, err := b.processEventsForBlock(head.Number)
-		logsCh <- logsResult{logs: logs, ens: ens, err: err}
+		logs, err := b.processEventsForBlock(head.Number)
+		logsCh <- logsResult{logs: logs, err: err}
 	}()
 	go func() {
 		data, contracts, err := b.getInternalDataForBlock(ctxInternal, head.Hash, height, transactions)
@@ -1845,7 +1827,6 @@ func (b *EthereumRPC) getBlockAuxData(head *rpcHeader, height uint32, transactio
 	internalRes := <-internalCh
 	return &blockAuxData{
 		logs:         logsRes.logs,
-		ens:          logsRes.ens,
 		internalData: internalRes.data,
 		contracts:    internalRes.contracts,
 		internalErr:  internalRes.err,
@@ -1882,14 +1863,11 @@ func (b *EthereumRPC) GetBlock(hash string, height uint32) (*bchain.Block, error
 	}
 	// error fetching internal data does not stop the block processing
 	var blockSpecificData *bchain.EthereumBlockSpecificData
-	// pass internalData error and ENS records in blockSpecificData to be stored
-	if aux.internalErr != nil || len(aux.ens) > 0 || len(aux.contracts) > 0 {
+	// pass internalData error and contracts in blockSpecificData to be stored
+	if aux.internalErr != nil || len(aux.contracts) > 0 {
 		blockSpecificData = &bchain.EthereumBlockSpecificData{}
 		if aux.internalErr != nil {
 			blockSpecificData.InternalDataError = aux.internalErr.Error()
-		}
-		if len(aux.ens) > 0 {
-			blockSpecificData.AddressAliasRecords = aux.ens
 		}
 		if len(aux.contracts) > 0 {
 			blockSpecificData.Contracts = aux.contracts
@@ -2430,6 +2408,63 @@ func (b *EthereumRPC) observePendingFloorStranded(source string) {
 // blocks, since the base fee can rise at most 12.5% per block (1.125^6 ≈ 2). Tunable.
 const eip1559BaseFeeMultiplier = 2
 
+// eip1559FeeHistoryBlocks is the eth_feeHistory window the on-chain tiers are read from. A tip spike
+// is usually a single block; eight blocks (~100 s on mainnet) keep it in the quote long enough for the
+// transaction that follows it, where a four-block window drops it two blocks later.
+//
+// The window ends at "latest", not "pending": a pending row is the block the node is building, sorted
+// by tip and only partly filled, so its percentiles are inflated and the window max would carry them.
+// Backends without a pending block (Erigon) silently shorten the window by one instead. "latest" is
+// eight mined blocks on every client, which is what the replay the ladder was tuned on scored.
+const eip1559FeeHistoryBlocks = 8
+
+// eip1559RewardPercentiles are the reward percentiles requested per block: the 20th is the floor every
+// tier is built on, the 50th prices High, the 99th Instant.
+var eip1559RewardPercentiles = []int{20, 50, 99}
+
+// eip1559TierTips reduces the eth_feeHistory reward matrix (one row per block, one column per
+// requested percentile) to the low/medium/high/instant tips. Each column is reduced by its window
+// maximum, so the busiest recent block prices the quote. A mean buys the same reliability only by
+// overpaying (the p90 mean priced High at 11x the clearing tip on mainnet), and a 4-block median
+// forgets a spike two blocks later (a p20-median floor ladder missed the next block 15% of the time).
+//
+//	low     = max p20
+//	medium  = 1.5 * low
+//	high    = max p50, at least medium
+//	instant = max p99, at least high
+//
+// Short or undecodable rows are skipped. An empty or all-zero matrix (idle chains, backends without
+// rewards) yields zero tips: there is no priority competition to price.
+func eip1559TierTips(reward [][]string) [4]*big.Int {
+	columnMax := func(col int) *big.Int {
+		m := new(big.Int)
+		for _, row := range reward {
+			if len(row) <= col {
+				continue
+			}
+			v, err := hexutil.DecodeBig(row[col])
+			if err != nil {
+				continue
+			}
+			if v.Cmp(m) > 0 {
+				m = v
+			}
+		}
+		return m
+	}
+	maxBig := func(a, b *big.Int) *big.Int { // a copy, so no two tiers share a value
+		if a.Cmp(b) >= 0 {
+			return new(big.Int).Set(a)
+		}
+		return new(big.Int).Set(b)
+	}
+	low := columnMax(0)
+	medium := new(big.Int).Div(new(big.Int).Mul(low, big.NewInt(3)), big.NewInt(2))
+	high := maxBig(columnMax(1), medium)
+	instant := maxBig(columnMax(2), high)
+	return [4]*big.Int{low, medium, high, instant}
+}
+
 // EthereumTypeGetEip1559Fees retrieves Eip1559Fees, if supported
 func (b *EthereumRPC) EthereumTypeGetEip1559Fees() (*bchain.Eip1559Fees, error) {
 	if !b.ChainConfig.Eip1559Fees {
@@ -2450,7 +2485,7 @@ func (b *EthereumRPC) EthereumTypeGetEip1559Fees() (*bchain.Eip1559Fees, error) 
 		// so configured networks still return EIP-1559 fees instead of nil, which resolves to empty fees.
 	}
 
-	// otherwise use algorithm from here https://docs.alchemy.com/docs/how-to-build-a-gas-fee-estimator-using-eip-1559
+	// otherwise estimate from eth_feeHistory, see docs/fees.md "On-chain"
 	ctx, cancel := context.WithTimeout(context.Background(), b.Timeout)
 	defer cancel()
 
@@ -2463,63 +2498,30 @@ func (b *EthereumRPC) EthereumTypeGetEip1559Fees() (*bchain.Eip1559Fees, error) 
 		GasUsedRatio  []float64  `json:"gasUsedRatio"`
 	}
 	var h history
-	percentiles := []int{
-		20, // low
-		70, // medium
-		90, // high
-		99, // instant
-	}
-	blocks := 4
-
-	err := b.RPC.CallContext(ctx, &h, "eth_feeHistory", blocks, "pending", percentiles)
+	err := b.RPC.CallContext(ctx, &h, "eth_feeHistory", eip1559FeeHistoryBlocks, "latest", eip1559RewardPercentiles)
 	if err != nil {
 		return nil, err
 	}
-	if len(h.BaseFeePerGas) < blocks {
+	// A full window is required: a chain younger than eip1559FeeHistoryBlocks gets no on-chain
+	// estimate (nil, resolved by the API as empty fees) rather than tiers priced from a few blocks.
+	if len(h.BaseFeePerGas) < eip1559FeeHistoryBlocks {
 		return nil, nil
 	}
 
 	hs, _ := json.Marshal(h)
-	baseFee, _ := hexutil.DecodeUint64(h.BaseFeePerGas[blocks-1])
-	// SetUint64, not big.NewInt(int64(...)): base fee is wei and a value above math.MaxInt64
-	// (~9.22e18) would wrap negative on the int64 cast. Unreachable on mainnet today but possible
-	// on high-fee L2s. Matches the header path in attachBlockGas.
-	fees.BaseFeePerGas = new(big.Int).SetUint64(baseFee)
-	// We expose only baseFeePerGas here and deliberately do NOT add a separate "next block" base-fee
-	// field. eth_feeHistory returns one extra projected element beyond the requested range, but its
-	// meaning is backend-dependent: nodes with no distinct pending block (e.g. Erigon, which ethereum
-	// mainnet uses) drop the extra element, so baseFeePerGas[blocks-1] is already the next block's
-	// projected fee; other backends (some L2s) keep it and shift the indices, making the extra element
-	// either N+1 or an N+2 estimate computed off an incomplete pending block. No single field can
-	// describe all of these. Clients that need an exact next-block base fee should use the
-	// subscribeNewBlock evmData push, which carries the real previous-block header.
+	// The last baseFeePerGas element is the node's projection for the block after the window, computed
+	// with the chain's own EIP-1559 parameters (OP-stack chains use a different denominator and
+	// elasticity, so deriving it from the header here would be wrong there). geth and Erigon both
+	// append it after the window's own base fees; indexing from the end does not depend on which.
+	baseFee, err := hexutil.DecodeBig(h.BaseFeePerGas[len(h.BaseFeePerGas)-1])
+	if err != nil {
+		return nil, errors.Annotate(err, "eth_feeHistory baseFeePerGas")
+	}
+	fees.BaseFeePerGas = baseFee
 	glog.Info("eth_feeHistory ", string(hs))
 
-	for i := 0; i < 4; i++ {
-		var f bchain.Eip1559Fee
-		// Per-tier tip: average of the requested reward percentile (low=20th .. instant=99th) over the window.
-		// A compliant eth_feeHistory row has one reward per requested percentile, but guard the column index
-		// so a non-conforming backend returning a short row skips that row instead of panicking; the divisor
-		// counts only the rows actually summed so skipped rows don't deflate the average.
-		priorityFee := int64(0)
-		rows := int64(0)
-		for j := 0; j < len(h.Reward); j++ {
-			if len(h.Reward[j]) <= i {
-				continue
-			}
-			p, _ := hexutil.DecodeUint64(h.Reward[j][i])
-			priorityFee += int64(p)
-			rows++
-		}
-		if rows > 0 {
-			priorityFee /= rows
-		}
-		// A zero tip is a deliberate, accepted outcome on idle chains: when eth_feeHistory reports empty or
-		// all-zero reward percentiles (quiet testnets such as Sepolia, or a backend that omits
-		// rewards) there is no priority competition to price, so maxPriorityFeePerGas is 0. maxFeePerGas
-		// still covers eip1559BaseFeeMultiplier*baseFee below, so the tx stays mineable.
-		tip := big.NewInt(priorityFee)
-		f.MaxPriorityFeePerGas = tip
+	for i, tip := range eip1559TierTips(h.Reward) {
+		f := bchain.Eip1559Fee{MaxPriorityFeePerGas: tip}
 		// maxFeePerGas must cover the next-block base fee plus the tip, with headroom for base-fee
 		// growth while the tx waits: maxFeePerGas = eip1559BaseFeeMultiplier*baseFee + tip. The previous
 		// code put only the tip here (omitting the base fee), which is below the base fee and therefore
@@ -2585,7 +2587,7 @@ func (b *EthereumRPC) SendRawTransaction(hex string, disableAlternativeRPC bool)
 	duration := time.Since(start).Round(time.Millisecond)
 	b.observeSendTxPath(path, retErr)
 	if retErr != nil {
-		glog.Errorf("eth_sendRawTransaction to the primary RPC rejected %s after %v: %v", decoded, duration, retErr)
+		glog.Warningf("eth_sendRawTransaction to the primary RPC rejected %s after %v: %v", decoded, duration, retErr)
 		return txid, retErr
 	}
 	glog.Infof("eth_sendRawTransaction to the primary RPC accepted %s as txid %s in %v", decoded, txid, duration)

@@ -547,9 +547,9 @@ func TestLongExplorerNameWraps(t *testing.T) {
 	if !strings.Contains(string(css), "max-width: min(20rem, calc(100vw - 32px));") || strings.Contains(string(css), ".hub-explorers") {
 		t.Error("explorer menu must stay within the viewport and the home chip rules must be gone")
 	}
-	min, err := os.ReadFile("../static/css/hub.min.11.css")
+	min, err := os.ReadFile("../static/css/hub.min.12.css")
 	if err != nil || !strings.Contains(string(min), ".hub-xmenu-list{") || !strings.Contains(string(min), ".hub-footer-explorers-inner{") || strings.Contains(string(min), ".hub-explorer{") {
-		t.Error("hub.min.11.css is not rebuilt")
+		t.Error("hub.min.12.css is not rebuilt")
 	}
 }
 
@@ -592,25 +592,25 @@ func TestHomeProductCarouselAssets(t *testing.T) {
 	if regexp.MustCompile(`(?m)^\.hub-products-nav:hover`).MatchString(string(css)) {
 		t.Error("a top-level .hub-products-nav:hover sticks after a tap on touch screens")
 	}
-	min, err := os.ReadFile("../static/css/hub.min.11.css")
+	min, err := os.ReadFile("../static/css/hub.min.12.css")
 	if err != nil || !strings.Contains(string(min), ".hub-products-strip.hub-products-carousel{") || !strings.Contains(string(min), ".hub-products-nav{") {
-		t.Error("hub.min.11.css is not rebuilt with the carousel rules")
+		t.Error("hub.min.12.css is not rebuilt with the carousel rules")
 	}
-	js, err := os.ReadFile("../static/js/main.min.11.js")
+	js, err := os.ReadFile("../static/js/main.min.12.js")
 	if err != nil {
 		t.Fatal(err)
 	}
 	for _, want := range []string{"Previous products", "Next products", "prefers-reduced-motion: reduce", `"aria-hidden","true"`, "passive:!1"} {
 		if !strings.Contains(string(js), want) {
-			t.Errorf("main.min.11.js is not rebuilt with the carousel: missing %q", want)
+			t.Errorf("main.min.12.js is not rebuilt with the carousel: missing %q", want)
 		}
 	}
 	// every product shows once: the carousel no longer appends copies of the tiles
 	if strings.Contains(string(js), "hub-product-clone") || strings.Contains(string(js), "cloneNode") {
-		t.Error("main.min.11.js still copies the product tiles")
+		t.Error("main.min.12.js still copies the product tiles")
 	}
 	if !strings.Contains(string(min), ".hub-products-strip::-webkit-scrollbar{display:none}") || !strings.Contains(string(min), "scrollbar-width:none") {
-		t.Error("hub.min.11.css must hide the product strip scrollbar")
+		t.Error("hub.min.12.css must hide the product strip scrollbar")
 	}
 }
 
@@ -619,20 +619,20 @@ func TestHomeProductCarouselAssets(t *testing.T) {
 // minifier merges .sec-amt into a ".base-amt,.cbase-amt,.csec-amt,.sec-amt" rule, and the switch
 // then hides every amount. It also needs the default secondary_coin cookie code.
 func TestMainAssetsCurrencySwitch(t *testing.T) {
-	css, err := os.ReadFile("../static/css/main.min.11.css")
+	css, err := os.ReadFile("../static/css/main.min.12.css")
 	if err != nil {
 		t.Fatal(err)
 	}
 	for _, rule := range []string{"}.prim-amt{display:initial}", "}.sec-amt{display:none}"} {
 		if !strings.Contains(string(css), rule) {
-			t.Errorf("main.min.11.css must keep the stand-alone rule %q (build it with csso --no-restructure)", rule[1:])
+			t.Errorf("main.min.12.css must keep the stand-alone rule %q (build it with csso --no-restructure)", rule[1:])
 		}
 	}
-	js, err := os.ReadFile("../static/js/main.min.11.js")
+	js, err := os.ReadFile("../static/js/main.min.12.js")
 	if err != nil {
 		t.Fatal(err)
 	}
 	if !strings.Contains(string(js), "secondaryCoinDefault") {
-		t.Error("main.min.11.js is not rebuilt with the default secondary_coin cookie")
+		t.Error("main.min.12.js is not rebuilt with the default secondary_coin cookie")
 	}
 }

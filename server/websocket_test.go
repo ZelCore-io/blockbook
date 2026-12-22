@@ -1119,14 +1119,67 @@ func TestEstimateFeeRejectsTooManyBlocks(t *testing.T) {
 	}
 }
 
+func TestConfigureSubscribeAddressesLimitDefaultsByChainFamily(t *testing.T) {
+	for _, tc := range []struct {
+		chainType bchain.ChainType
+		want      int
+	}{
+		{bchain.ChainBitcoinType, defaultWsMaxSubscribeAddressesUTXO},
+		{bchain.ChainEthereumType, defaultWsMaxSubscribeAddressesEVM},
+	} {
+		s := &WebsocketServer{}
+		if err := s.configureSubscribeAddressesLimit("fake", tc.chainType); err != nil {
+			t.Fatal(err)
+		}
+		if s.maxSubscribeAddresses != tc.want {
+			t.Fatalf("chain type %d: maxSubscribeAddresses = %d, want %d", tc.chainType, s.maxSubscribeAddresses, tc.want)
+		}
+	}
+	if defaultWsMaxSubscribeAddressesUTXO <= defaultWsMaxSubscribeAddressesEVM {
+		t.Fatal("UTXO default must exceed the EVM default: a UTXO wallet subscribes every derived address")
+	}
+}
+
+func TestConfigureSubscribeAddressesLimitEnvOverride(t *testing.T) {
+	t.Setenv("FAKE_WS_MAX_SUBSCRIBE_ADDRESSES", "7")
+	s := &WebsocketServer{}
+	if err := s.configureSubscribeAddressesLimit("fake", bchain.ChainBitcoinType); err != nil {
+		t.Fatal(err)
+	}
+	if s.maxSubscribeAddresses != 7 {
+		t.Fatalf("maxSubscribeAddresses = %d, want 7", s.maxSubscribeAddresses)
+	}
+
+	t.Setenv("FAKE_WS_MAX_SUBSCRIBE_ADDRESSES", "-1")
+	if err := s.configureSubscribeAddressesLimit("fake", bchain.ChainBitcoinType); err == nil {
+		t.Fatal("expected error for a negative value")
+	}
+}
+
+func TestUnmarshalAddressesZeroLimitDisablesCap(t *testing.T) {
+	addresses := make([]string, defaultWsMaxSubscribeAddressesUTXO+1)
+	for i := range addresses {
+		addresses[i] = dbtestdata.Addr1
+	}
+	params, err := json.Marshal(WsSubscribeAddressesReq{Addresses: addresses})
+	if err != nil {
+		t.Fatal(err)
+	}
+	parser, _ := setupChain(t)
+	s := &WebsocketServer{chainParser: parser, maxSubscribeAddresses: 0}
+	if _, _, err := s.unmarshalAddresses(params); err != nil {
+		t.Fatalf("limit 0 must disable the cap, got %v", err)
+	}
+}
+
 func TestUnmarshalAddressesRejectsTooManyAddresses(t *testing.T) {
-	addresses := make([]string, maxWebsocketSubscribeAddresses+1)
+	addresses := make([]string, defaultWsMaxSubscribeAddressesEVM+1)
 	params, err := json.Marshal(WsSubscribeAddressesReq{Addresses: addresses})
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	s := &WebsocketServer{}
+	s := &WebsocketServer{maxSubscribeAddresses: defaultWsMaxSubscribeAddressesEVM}
 	_, _, err = s.unmarshalAddresses(params)
 	if err == nil {
 		t.Fatal("expected error")
@@ -1647,4 +1700,70 @@ func TestWebsocketShutdownIsIdempotent(t *testing.T) {
 	if err := s.Shutdown(ctx); err != nil {
 		t.Fatalf("second Shutdown() = %v, want nil", err)
 	}
+}
+
+// A private relay send is announced only to subscribers of the addresses the mempool indexed it
+// under - its NotifyAddrDescs - and never on the global new-transaction stream; the same transaction
+// seen publicly reaches every address it touches and the global stream.
+func TestNewTxRecipientsRestrictsPrivateSend(t *testing.T) {
+	parser, _ := setupChain(t)
+	senderDesc, err := parser.GetAddrDescFromAddress(dbtestdata.Addr1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	routerDesc, err := parser.GetAddrDescFromAddress(dbtestdata.Addr2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sub := func(id string) map[*websocketChannel]*addressDetails {
+		return map[*websocketChannel]*addressDetails{{}: {requestID: id}}
+	}
+	s := &WebsocketServer{
+		chainParser: parser,
+		addressSubscriptions: map[string]map[*websocketChannel]*addressDetails{
+			string(senderDesc): sub("sender"),
+			string(routerDesc): sub("router"),
+		},
+		newTransactionSubscriptions: map[*websocketChannel]string{{}: "global"},
+	}
+	tx := &bchain.MempoolTx{
+		Vin:  []bchain.MempoolVin{{AddrDesc: senderDesc}},
+		Vout: []bchain.Vout{{ScriptPubKey: bchain.ScriptPubKey{Hex: dbtestdata.AddressToPubKeyHex(dbtestdata.Addr2, parser)}}},
+	}
+
+	subscribed, global := s.newTxRecipients(tx)
+	if _, ok := subscribed[string(routerDesc)]; !ok || len(subscribed) != 2 || !global {
+		t.Fatalf("public tx: subscribed = %d addresses, global = %v, want both addresses and the global stream", len(subscribed), global)
+	}
+
+	tx.Private = true
+	tx.NotifyAddrDescs = []bchain.AddressDescriptor{senderDesc}
+	subscribed, global = s.newTxRecipients(tx)
+	if _, ok := subscribed[string(senderDesc)]; !ok || len(subscribed) != 1 {
+		t.Fatalf("private tx: subscribed = %v, want only the sender", subscribed)
+	}
+	if global {
+		t.Fatal("private tx: announced on the global new-transaction stream")
+	}
+}
+
+// newTxRecipients runs on the mempool goroutine while websocket clients subscribe concurrently.
+func TestNewTxRecipientsConcurrentWithSubscribe(t *testing.T) {
+	s := &WebsocketServer{
+		addressSubscriptions:        map[string]map[*websocketChannel]*addressDetails{},
+		newTransactionSubscriptions: map[*websocketChannel]string{},
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for i := 0; i < 1000; i++ {
+			s.newTransactionSubscriptionsLock.Lock()
+			s.newTransactionSubscriptions[&websocketChannel{}] = "id"
+			s.newTransactionSubscriptionsLock.Unlock()
+		}
+	}()
+	for i := 0; i < 1000; i++ {
+		s.newTxRecipients(&bchain.MempoolTx{})
+	}
+	<-done
 }

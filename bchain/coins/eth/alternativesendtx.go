@@ -185,7 +185,7 @@ func NewAlternativeSendTxProvider(network string, rpcTimeout int, mempoolTxsTime
 // wrappedMempool is the slice of MempoolEthereumType the cache path drives, narrowed so tests can
 // observe the calls the retention coupling depends on.
 type wrappedMempool interface {
-	AddOrRefreshTransactionInMempool(txid string) bool
+	AddOrRefreshPrivateTransactionInMempool(txid string) bool
 	RemoveTransactionFromMempool(txid string)
 }
 
@@ -397,8 +397,20 @@ func decodeRawTx(rawTxHex string) decodedTx {
 	if err := tx.UnmarshalBinary(ethcommon.FromHex(rawTxHex)); err != nil {
 		return decodedTx{err: err}
 	}
-	sender, err := types.Sender(types.LatestSignerForChainID(tx.ChainId()), &tx)
+	sender, err := types.Sender(senderSigner(&tx), &tx)
 	return decodedTx{tx: &tx, sender: sender, err: err}
+}
+
+// senderSigner picks the signer that recovers tx's sender from the chain id the transaction carries.
+// LatestSignerForChainID PANICS for a chain id of zero, which is what an unprotected (pre-EIP-155)
+// legacy transaction decodes to and what a typed transaction may carry - both reach here straight from
+// an unauthenticated sendtx request. Such a legacy transaction is Homestead-signed; a typed one is
+// rejected by the Homestead signer with an error instead of a panic.
+func senderSigner(tx *types.Transaction) types.Signer {
+	if chainID := tx.ChainId(); chainID != nil && chainID.Sign() > 0 {
+		return types.LatestSignerForChainID(chainID)
+	}
+	return types.HomesteadSigner{}
 }
 
 // inBackground runs the post-send fetch-back off the send path, so the wallet's answer does not wait for
@@ -551,14 +563,7 @@ func decodeAlternativeSendTx(rawTxHex string) (*alternativeSendTx, error) {
 	if err := tx.UnmarshalBinary(ethcommon.FromHex(rawTxHex)); err != nil {
 		return nil, err
 	}
-	// LatestSignerForChainID PANICS for a chain id of zero or nil, which is what an unprotected
-	// (pre-EIP-155) legacy transaction decodes to - and a panic here would abort the response to a
-	// wallet whose transaction the relay has already accepted. Such a transaction is Homestead-signed.
-	var signer types.Signer = types.HomesteadSigner{}
-	if chainID := tx.ChainId(); chainID != nil && chainID.Sign() > 0 {
-		signer = types.LatestSignerForChainID(chainID)
-	}
-	sender, err := types.Sender(signer, &tx)
+	sender, err := types.Sender(senderSigner(&tx), &tx)
 	if err != nil {
 		return nil, err
 	}
@@ -907,7 +912,8 @@ func (p *AlternativeSendTxProvider) cacheMempoolTransaction(txid string, tx *bch
 	if p.mempool != nil {
 		// AddOrRefresh, not Add: a re-send restamps the cache entry, and the wrapped entry must age with
 		// it or the mempool sweep drops the address index while the cache still serves the tx (#1573).
-		p.mempool.AddOrRefreshTransactionInMempool(txid)
+		// Private: indexed under the sender only, so no other address subscription learns of it.
+		p.mempool.AddOrRefreshPrivateTransactionInMempool(txid)
 		// A concurrent higher-generation send for this slot can evict txid from both stores during the
 		// add above, which then re-inserts it into the wrapped mempool only - and reconcile walks just
 		// the provider cache, so that orphan would linger as "Unconfirmed" until the wrapped mempool
