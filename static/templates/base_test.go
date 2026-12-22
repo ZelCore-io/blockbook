@@ -173,12 +173,12 @@ func TestShellSecondaryCurrencySwitch(t *testing.T) {
 }
 
 func TestShellNoGoogleFonts(t *testing.T) {
-	html := renderShell(t, map[string]any{"Minified": ".min.11"})
+	html := renderShell(t, map[string]any{"Minified": ".min.12"})
 	if strings.Contains(html, "fonts.googleapis") || strings.Contains(html, "fonts.gstatic") {
 		t.Error("shell loads Google Fonts")
 	}
-	main := strings.Index(html, `href="/static/css/main.min.11.css"`)
-	hub := strings.Index(html, `href="/static/css/hub.min.11.css"`)
+	main := strings.Index(html, `href="/static/css/main.min.12.css"`)
+	hub := strings.Index(html, `href="/static/css/hub.min.12.css"`)
 	if main < 0 || hub < 0 || hub < main {
 		t.Error("hub stylesheet must load after main.css")
 	}
