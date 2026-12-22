@@ -1,16 +1,33 @@
 # Changelog
 
-## Unreleased (fork)
+## 0.6.0+zelcore.4
 
-Not released yet; `configs/environ.json` is unchanged.
+Upstream sync with a one-way database upgrade. Read the database item before the first start.
+Everything under `0.6.0+zelcore.3` below is included.
 
 - **Upstream base:** upstream development branch merged through `284208cd` (54 commits after `0cbf6324`). The upstream changes are listed under "Unreleased" below.
-- **One-way database upgrade, dbVersion 7 to 8:** the first start upgrades the database in place on every coin, UTXO and EVM. There is no resync; EVM databases lose the unused `addressAliases` column family. An older binary then refuses the database with `DB is not compatible`. Take a snapshot of the stopped v7 database before the first start: rolling back needs that snapshot or a full resync. Upgrade one replica at a time.
+- **One-way database upgrade, dbVersion 7 to 8:** the first start upgrades the database in place on every coin, UTXO and EVM. There is no resync; EVM databases lose the unused `addressAliases` column family. An older binary then refuses the upgraded database with `DB is not compatible`. Stop Blockbook and keep a copy of the v7 database before the first start: rolling back needs that copy or a full resync. Upgrade one replica at a time.
 - **Zcash NU8:** Zebra 7.0.0 to 8.0.1. Zebra 7 cannot follow mainnet past block 3,685,000. Coinbase transactions are V7 from that block and are now recognized as coinbase.
 - **Zcash blocks indexed from block 3,685,000 by an older version:** balances, UTXOs and address history are correct and need no reindex. The indexed coinbase has no input, so it is not reported as coinbase or in `immatureBalance` until it is 100 blocks deep, and coinbase transactions already in the transaction cache keep an empty `vin`. Only a resync, or a snapshot from before that block, restores those inputs.
+- **Zcash block time and undo data:** `averageBlockTimeMs` on mainnet is 25000 (was 75000). `block_addresses_to_keep` is 1000 on mainnet and testnet (was 300), because Zebra can reorganize up to 1000 blocks. On an existing database the window grows with new blocks and is complete 700 blocks after the upgrade.
+- **Zero coinbase maturity:** `minimumCoinbaseConfirmations` is 720, the consensus value (was the default 100). Undo data is kept for 720 blocks as a result; an existing database logs a missing-blocks warning until 420 more blocks are indexed.
 - **Kept from the fork:** `unconfirmedBalance` is always returned for `details=basic`, now next to upstream's `immatureBalance`; `nolisten=1` stays in the shared `bitcoin.conf` template (upstream #1851 is not taken).
 - **Changed responses:** an unknown path under `/api/` returns 404 with `{"error":"Not found"}` instead of the status document with 200. `/api/`, `/api/v1/` and `/api/v2/` still return the status with 200; `/api/v1` and `/api/v2` redirect to them. ENS names are no longer resolved.
 - **Changed WebSocket defaults:** 250 `getAccountInfo` accounts per connection (was 42), 128 pending requests (was 48), 5000 addresses per `subscribeAddresses` on UTXO coins (was 1000; EVM stays 1000).
+- **Node pins, Bitcoin family:** Bitcoin Core 31.3, Bitcoin Cash Node 29.2.0 (it refuses to start if `excessiveblocksize` is set), Dash Core 24.0.7, Groestlcoin Core 32.1 (with `rpcmaxconnections=128`), Litecoin Core 0.21.5.8 and Monacoin Core 0.20.5.
+- **Node pins, EVM and others:** core-geth 1.12.23 (Ethereum Classic), BSC 1.8.2, Bor 2.11.1 and Heimdall 0.13.2 (Polygon), Nitro 3.11.5 (Robinhood), java-tron 4.8.2.4 (Tron), and newer nanoreth (HyperEVM), Prysm (Ethereum) and Erigon (Ethereum testnets) versions.
+- **Other config changes:** Base uses `averageBlockTimeMs` 200 and keeps undo data for 2250 blocks, Ethereum archive estimates fees on-chain, and Tron offers the standard fiat currency list.
+- **Version:** `configs/environ.json` is `0.6.0+zelcore.4`.
+
+## 0.6.0+zelcore.3
+
+Fixes on the same upstream base and database version as `0.6.0+zelcore.2`. The tag was set
+without a version change, so a binary built from it reports `0.6.0+zelcore.2`.
+
+- **Very large address balances:** address records over 1 MiB are updated in packed form instead of being unpacked for every block ([#57](https://github.com/ZelCore-io/blockbook/pull/57)). This lowers memory and CPU use on chains with very busy addresses. The database format is unchanged.
+- **`subscribeNewTransaction` on all UTXO coins:** every UTXO coin config now has the `-enablesubnewtx` flag in `additional_params` ([#56](https://github.com/ZelCore-io/blockbook/pull/56)). EVM and Tron configs are unchanged.
+- **Raptoreum asset transfers:** the P2PKH recipient of an asset transfer output is shown ([#55](https://github.com/ZelCore-io/blockbook/pull/55)). Display only, no reindex.
+- **`deploy-blockbook.sh`:** checks the effective Insight port and the CPU instruction set before installing, leaves the service running after a rollback, and reads the restart baseline after the service has started ([#53](https://github.com/ZelCore-io/blockbook/pull/53), [#54](https://github.com/ZelCore-io/blockbook/pull/54)).
 
 ## 0.6.0+zelcore.2
 
