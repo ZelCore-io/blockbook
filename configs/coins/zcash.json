@@ -50,7 +50,7 @@
             "parse": true,
             "mempool_workers": 4,
             "mempool_sub_workers": 8,
-            "block_addresses_to_keep": 300,
+            "block_addresses_to_keep": 1000,
             "xpub_magic": 76067358,
             "slip44": 133,
             "additional_params": {
