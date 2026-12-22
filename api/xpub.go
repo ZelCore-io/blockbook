@@ -889,6 +889,18 @@ func (w *Worker) GetXpubAddress(xpub string, page int, txsOnPage int, option Acc
 		}
 	}
 
+	var immature big.Int
+	for _, da := range data.addresses {
+		for i := range da {
+			if ad := &da[i]; ad.balance != nil && ad.balance.BalanceSat.Sign() > 0 {
+				adImmature, err := w.db.GetImmatureCoinbaseBalance(ad.addrDesc)
+				if err != nil {
+					return nil, err
+				}
+				immature.Add(&immature, adImmature)
+			}
+		}
+	}
 	addr := Address{
 		Paging:                pg,
 		AddrStr:               xpub,
@@ -899,6 +911,7 @@ func (w *Worker) GetXpubAddress(xpub string, page int, txsOnPage int, option Acc
 		AddrTxCount:           addrTxCount,
 		UnconfirmedBalanceSat: (*Amount)(&uBalSat),
 		UnconfirmedTxs:        unconfirmedTxs,
+		ImmatureBalanceSat:    amountOrNil(&immature),
 		Transactions:          txs,
 		Txids:                 txids,
 		UsedTokens:            usedTokens,

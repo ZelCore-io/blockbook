@@ -67,7 +67,9 @@ jobs:
   connectivity-tests:
     name: Connectivity Tests
     runs-on: [self-hosted, bb-dev-selfhosted]
-    timeout-minutes: 30
+    # First self-hosted job of the chain, so it (re)builds the build image
+    # after a build/docker change; the ceiling leaves room for that.
+    timeout-minutes: 60
     needs: unit-tests
     # Live backend access requires an explicit manual opt-in, never a PR/push.
     if: ${{ github.event_name == 'workflow_dispatch' && inputs.run_live_tests }}

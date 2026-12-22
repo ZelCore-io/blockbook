@@ -4,8 +4,10 @@ import (
 	"context"
 	"encoding/hex"
 	"encoding/json"
+	stderrors "errors"
 	"io"
 	"math/big"
+	"net"
 	"net/http"
 	"net/netip"
 	"net/url"
@@ -37,7 +39,7 @@ const maxWebsocketMessageBytes int64 = 4 * 1024 * 1024
 // defaultWsPendingRequestsLimit is the default per-connection cap on
 // concurrently executing requests; override with
 // <network>_WS_PENDING_REQUESTS_LIMIT (0 disables), see docs/env.md.
-const defaultWsPendingRequestsLimit = 48
+const defaultWsPendingRequestsLimit = 128
 
 // maxWebsocketMempoolFiltersResponses caps per-connection getMempoolFilters
 // requests over their whole lifecycle: the slot is acquired before the handler
@@ -56,10 +58,19 @@ const maxWebsocketEstimateFeeBlocks = 32
 // in-flight transactions; the cap keeps a malformed or hostile request from forcing unbounded work,
 // and it bounds how far the pending-nonce walk can advance in one request.
 const maxPrivatePendingNonces = 64
-const maxWebsocketSubscribeAddresses = 1000
+
+// Per-connection subscribeAddresses caps by chain family. A UTXO wallet subscribes
+// every derived address of every account (Trezor Suite: 40 per fresh account, all
+// wallets on one connection), an EVM account is a single address.
+const defaultWsMaxSubscribeAddressesUTXO = 5000
+const defaultWsMaxSubscribeAddressesEVM = 1000
 const maxWebsocketSubscribeAddressesWithNewBlockTxs = 100
 const maxWebsocketSubscribeFiatRatesTokens = 1000
 const websocketLogPreviewBytes = 256
+const websocketErrorTextBytes = 1024
+
+// websocketErrorLogsPerSecond caps client-triggered Error lines; glog exits the process on a full disk.
+const websocketErrorLogsPerSecond = 10
 
 // allRates is a special "currency" parameter that means all available currencies
 const allFiatRates = "!ALL!"
@@ -152,6 +163,9 @@ type WebsocketServer struct {
 	// pendingRequestsLimit caps how many requests a single connection may have
 	// executing concurrently before it is closed; 0 disables the cap.
 	pendingRequestsLimit int
+	// maxSubscribeAddresses caps the address list of one subscribeAddresses
+	// request; 0 disables the cap.
+	maxSubscribeAddresses int
 	// ipBlockEnabled gates the whole IP blocklist: true only when the rate limit can
 	// produce breaches (messageRateLimit > 0) and blocking is configured
 	// (ipBlockDuration > 0). When false, all block checks/sweeps are skipped.
@@ -164,6 +178,7 @@ type WebsocketServer struct {
 	activeChannels map[*websocketChannel]struct{}
 	activeRequests int
 	requestWg      sync.WaitGroup
+	errorLogBudget errorLogBudget
 }
 
 // NewWebsocketServer creates new websocket interface to blockbook and returns its handle
@@ -252,6 +267,9 @@ func NewWebsocketServer(db *db.RocksDB, chain bchain.BlockChain, mempool bchain.
 	if err := s.configurePendingRequestsLimit(is.GetNetwork()); err != nil {
 		return nil, err
 	}
+	if err := s.configureSubscribeAddressesLimit(is.GetNetwork(), s.chainParser.GetChainType()); err != nil {
+		return nil, err
+	}
 	if s.metrics != nil {
 		s.metrics.WebsocketNewBlockTxsSubscriptions.Set(0)
 		s.metrics.WebsocketUniqueIPs.Set(0)
@@ -327,6 +345,41 @@ func getWebsocketPayloadPreview(d []byte) string {
 		return string(d)
 	}
 	return string(d[:websocketLogPreviewBytes]) + "...(truncated)"
+}
+
+func truncateWebsocketText(s string) string {
+	if len(s) <= websocketErrorTextBytes {
+		return s
+	}
+	return s[:websocketErrorTextBytes] + "...(truncated)"
+}
+
+type errorLogBudget struct {
+	mu     sync.Mutex
+	second int64
+	count  int
+}
+
+// allow reports whether another error line fits into the current second's budget.
+// The window only moves forward, so a late, older timestamp cannot reset the count.
+func (b *errorLogBudget) allow(now time.Time) bool {
+	b.mu.Lock()
+	prevSecond, suppressed := b.second, 0
+	if sec := now.Unix(); sec > b.second {
+		suppressed = b.count - websocketErrorLogsPerSecond
+		b.second, b.count = sec, 0
+	}
+	b.count++
+	count := b.count
+	b.mu.Unlock()
+	// log outside the lock so a slow disk does not stall other failing requests
+	if suppressed > 0 {
+		glog.Warning("Suppressed ", suppressed, " websocket client error log lines in second ", time.Unix(prevSecond, 0).UTC().Format(time.RFC3339))
+	}
+	if count == websocketErrorLogsPerSecond+1 {
+		glog.Warning("Websocket client error log limit of ", websocketErrorLogsPerSecond, " lines per second reached, suppressing")
+	}
+	return count <= websocketErrorLogsPerSecond
 }
 
 // ServeHTTP sets up handler of websocket channel
@@ -675,7 +728,7 @@ func (s *WebsocketServer) inputLoop(c *websocketChannel) {
 			var req WsReq
 			err := json.Unmarshal(d, &req)
 			if err != nil {
-				glog.Error("Error parsing message from ", c.id, ", len ", len(d), ", preview ", getWebsocketPayloadPreview(d), ", ", err)
+				glog.Warning("Error parsing message from ", c.id, ", len ", len(d), ", preview ", getWebsocketPayloadPreview(d), ", ", err)
 				s.closeChannel(c, "protocol_error")
 				return
 			}
@@ -714,7 +767,7 @@ func (s *WebsocketServer) inputLoop(c *websocketChannel) {
 				s.onRequest(c, &req)
 			}(req)
 		case websocket.BinaryMessage:
-			glog.Error("Binary message received from ", c.id, ", ", c.ip)
+			glog.Warning("Binary message received from ", c.id, ", ", c.ip)
 			s.closeChannel(c, "protocol_error")
 			return
 		}
@@ -737,7 +790,10 @@ func (s *WebsocketServer) outputLoop(c *websocketChannel) {
 		err := c.conn.WriteJSON(m)
 		c.finalize(m)
 		if err != nil {
-			glog.Error("Error sending message to ", c.id, ", ", err)
+			// a write that loses the race with a closing connection is a normal disconnect
+			if !stderrors.Is(err, websocket.ErrCloseSent) && !stderrors.Is(err, net.ErrClosed) {
+				glog.Warning("Error sending message to ", c.id, ", ", err)
+			}
 			s.closeChannel(c, "write_error")
 			return
 		}
@@ -981,11 +1037,20 @@ func (s *WebsocketServer) onRequest(c *websocketChannel, req *WsReq) {
 	var data interface{}
 	// release is non-nil while this request holds a rate-capped endpoint slot.
 	var release func()
-	f, ok := requestHandlers[req.Method]
-	methodLabel := req.Method
+
+	requestHandler, ok := requestHandlers[req.Method]
 	if !ok {
-		methodLabel = unknownMethodLabel
+		s.metrics.WebsocketUnknownMethods.With(common.Labels{"method": unknownMethodLabel}).Inc()
+		s.metrics.WebsocketRequests.With(common.Labels{"method": unknownMethodLabel, "status": "failure"}).Inc()
+		glog.V(1).Info("Client ", c.id, " onMessage ", getWebsocketPayloadPreview([]byte(req.Method)), ": unknown method, data len ", len(req.Params), ", preview ", getWebsocketPayloadPreview(req.Params))
+		// a response carrying the request id lets the client match this failure
+		e := resultError{}
+		e.Error.Message = "Unknown method"
+		c.DataOut(&WsRes{ID: req.ID, Data: e})
+		return
 	}
+
+	methodLabel := req.Method
 	defer func() {
 		if r := recover(); r != nil {
 			glog.Error("Client ", c.id, ", onRequest ", req.Method, " recovered from panic: ", r)
@@ -1013,36 +1078,40 @@ func (s *WebsocketServer) onRequest(c *websocketChannel, req *WsReq) {
 	defer func() {
 		s.metrics.WebsocketReqDuration.With(common.Labels{"method": methodLabel}).Observe(float64(time.Since(t)) / 1e3) // in microseconds
 	}()
-	if ok {
-		if req.Method == "getMempoolFilters" {
-			if !c.acquireMempoolFiltersSlot() {
-				e := resultError{}
-				e.Error.Message = "mempool_filters_limit"
-				data = e
-				s.metrics.WebsocketRequests.With(common.Labels{"method": methodLabel, "status": "failure"}).Inc()
-				glog.Warning("Client ", c.id, " exceeded getMempoolFilters response limit, ", c.ip)
-				return
-			}
-			release = c.releaseMempoolFiltersSlot
-		}
-		data, err = f(s, c, req)
-		if err == nil {
-			glog.V(1).Info("Client ", c.id, " onRequest ", req.Method, " success")
-			s.metrics.WebsocketRequests.With(common.Labels{"method": methodLabel, "status": "success"}).Inc()
-		} else {
-			if apiErr, ok := err.(*api.APIError); !ok || !apiErr.Public {
-				glog.Error("Client ", c.id, " onMessage ", req.Method, ": ", errors.ErrorStack(err), ", data len ", len(req.Params), ", preview ", getWebsocketPayloadPreview(req.Params))
-			}
-			s.metrics.WebsocketRequests.With(common.Labels{"method": methodLabel, "status": "failure"}).Inc()
+
+	if req.Method == "getMempoolFilters" {
+		if !c.acquireMempoolFiltersSlot() {
 			e := resultError{}
-			// the ws protocol returns the message for every error, public or not, so redact here
-			e.Error.Message = common.RedactURLs(err.Error())
+			e.Error.Message = "mempool_filters_limit"
 			data = e
+			s.metrics.WebsocketRequests.With(common.Labels{"method": methodLabel, "status": "failure"}).Inc()
+			glog.Warning("Client ", c.id, " exceeded getMempoolFilters response limit, ", c.ip)
+			return
 		}
+		release = c.releaseMempoolFiltersSlot
+	}
+
+	data, err = requestHandler(s, c, req)
+	if err == nil {
+		glog.V(1).Info("Client ", c.id, " onRequest ", req.Method, " success")
+		s.metrics.WebsocketRequests.With(common.Labels{"method": methodLabel, "status": "success"}).Inc()
 	} else {
-		s.metrics.WebsocketUnknownMethods.With(common.Labels{"method": methodLabel}).Inc()
+		if apiErr, ok := err.(*api.APIError); (!ok || !apiErr.Public) && s.errorLogBudget.allow(time.Now()) {
+			msg := []interface{}{"Client ", c.id, " onMessage ", req.Method, ": ", truncateWebsocketText(errors.ErrorStack(err)), ", data len ", len(req.Params), ", preview ", getWebsocketPayloadPreview(req.Params)}
+			// a node rejecting a send, fee estimate or call is caused by the request
+			switch req.Method {
+			case "sendTransaction", "estimateFee", "rpcCall":
+				glog.Warning(msg...)
+			default:
+				glog.Error(msg...)
+			}
+		}
 		s.metrics.WebsocketRequests.With(common.Labels{"method": methodLabel, "status": "failure"}).Inc()
-		glog.V(1).Info("Client ", c.id, " onMessage ", getWebsocketPayloadPreview([]byte(req.Method)), ": unknown method, data len ", len(req.Params), ", preview ", getWebsocketPayloadPreview(req.Params))
+		e := resultError{}
+		// the ws protocol returns the message for every error, public or not, so redact here
+		// redact before truncating so a cut URL cannot escape redaction
+		e.Error.Message = truncateWebsocketText(common.RedactURLs(err.Error()))
+		data = e
 	}
 }
 
@@ -1501,11 +1570,11 @@ func (s *WebsocketServer) unmarshalAddresses(params []byte) ([]string, bool, err
 	if err != nil {
 		return nil, false, api.NewAPIError("Invalid subscribeAddresses params", true)
 	}
-	limit := maxWebsocketSubscribeAddresses
+	limit := s.maxSubscribeAddresses
 	if r.NewBlockTxs {
 		limit = maxWebsocketSubscribeAddressesWithNewBlockTxs
 	}
-	if len(r.Addresses) > limit {
+	if limit > 0 && len(r.Addresses) > limit {
 		return nil, false, api.NewAPIError("addresses max "+strconv.Itoa(limit), true)
 	}
 	rv := make([]string, 0, len(r.Addresses))
@@ -1969,7 +2038,12 @@ func (s *WebsocketServer) getNewTxSubscriptions(vins []bchain.MempoolVin, vouts 
 		processAddress(internalTransfers[i].From)
 		processAddress(internalTransfers[i].To)
 	}
+	return s.subscribedCandidates(candidates, newBlockTxsOnly)
+}
 
+// subscribedCandidates narrows candidate address descriptors to the ones with a matching
+// subscription; with newBlockTxsOnly, to subscribers that asked for confirmed block transactions.
+func (s *WebsocketServer) subscribedCandidates(candidates map[string]struct{}, newBlockTxsOnly bool) map[string]struct{} {
 	subscribed := make(map[string]struct{})
 	s.addressSubscriptionsLock.Lock()
 	defer s.addressSubscriptionsLock.Unlock()
@@ -1992,26 +2066,48 @@ func (s *WebsocketServer) getNewTxSubscriptions(vins []bchain.MempoolVin, vouts 
 	return subscribed
 }
 
-func (s *WebsocketServer) onNewTxAsync(tx *bchain.MempoolTx, subscribed map[string]struct{}) {
+func (s *WebsocketServer) onNewTxAsync(tx *bchain.MempoolTx, subscribed map[string]struct{}, global bool) {
 	atx, err := s.api.GetTransactionFromMempoolTx(tx)
 	if err != nil {
 		glog.Error("GetTransactionFromMempoolTx error ", err, " for ", tx.Txid)
 		return
 	}
-	s.sendOnNewTx(atx)
+	if global {
+		s.sendOnNewTx(atx)
+	}
 	for stringAddressDescriptor := range subscribed {
 		s.sendOnNewTxAddr(stringAddressDescriptor, atx, false)
 	}
 }
 
+// newTxRecipients returns the address subscriptions a mempool transaction is announced to and whether
+// it also goes on the global new-transaction stream. A private relay send reaches only subscribers of
+// the addresses the mempool indexed it under and never the global stream.
+func (s *WebsocketServer) newTxRecipients(tx *bchain.MempoolTx) (map[string]struct{}, bool) {
+	if tx.Private {
+		candidates := make(map[string]struct{}, len(tx.NotifyAddrDescs))
+		for _, addrDesc := range tx.NotifyAddrDescs {
+			candidates[string(addrDesc)] = struct{}{}
+		}
+		return s.subscribedCandidates(candidates, false), false
+	}
+	return s.getNewTxSubscriptions(tx.Vin, tx.Vout, tx.TokenTransfers, nil, false), s.hasNewTransactionSubscriptions()
+}
+
+func (s *WebsocketServer) hasNewTransactionSubscriptions() bool {
+	s.newTransactionSubscriptionsLock.Lock()
+	defer s.newTransactionSubscriptionsLock.Unlock()
+	return len(s.newTransactionSubscriptions) > 0
+}
+
 // OnNewTx is a callback that broadcasts info about a tx affecting subscribed address
 func (s *WebsocketServer) OnNewTx(tx *bchain.MempoolTx) {
-	subscribed := s.getNewTxSubscriptions(tx.Vin, tx.Vout, tx.TokenTransfers, nil, false)
-	if len(s.newTransactionSubscriptions) > 0 || len(subscribed) > 0 {
+	subscribed, global := s.newTxRecipients(tx)
+	if global || len(subscribed) > 0 {
 		if ok, _ := s.trackWork(); ok {
 			go func() {
 				defer s.workDone()
-				s.onNewTxAsync(tx, subscribed)
+				s.onNewTxAsync(tx, subscribed, global)
 			}()
 		}
 	}

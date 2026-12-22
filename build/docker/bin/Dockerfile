@@ -11,7 +11,7 @@ RUN apt-get update && \
                        libzstd-dev liblz4-dev graphviz && \
     apt-get clean
 ARG GOLANG_VERSION
-ENV GOLANG_VERSION=go1.25.4
+ENV GOLANG_VERSION=go1.26.11
 ENV ROCKSDB_VERSION=v9.10.0
 ENV GOPATH=/go
 ENV PATH=$PATH:$GOPATH/bin
@@ -34,10 +34,10 @@ fi
 
 # install and configure go
 ARG TARGETPLATFORM
-RUN if [ "$TARGETPLATFORM" = "linux/amd64" ]; then ARCHITECTURE=amd64; GO_SHA256=9fa5ffeda4170de60f67f3aa0f824e426421ba724c21e133c1e35d6159ca1bec; \
-    elif [ "$TARGETPLATFORM" = "linux/arm64" ]; then ARCHITECTURE=arm64; GO_SHA256=a68e86d4b72c2c2fecf7dfed667680b6c2a071221bbdb6913cf83ce3f80d9ff0; \
-    elif [ "$TARGETPLATFORM" = "linux/aarch64" ]; then ARCHITECTURE=arm64; GO_SHA256=a68e86d4b72c2c2fecf7dfed667680b6c2a071221bbdb6913cf83ce3f80d9ff0; \
-    else ARCHITECTURE=amd64; GO_SHA256=9fa5ffeda4170de60f67f3aa0f824e426421ba724c21e133c1e35d6159ca1bec; fi \
+RUN if [ "$TARGETPLATFORM" = "linux/amd64" ]; then ARCHITECTURE=amd64; GO_SHA256=9849f4e04ee35303714e34fbc3ac8ab44ea3e448a95aa182f91e3b9b79c710ec; \
+    elif [ "$TARGETPLATFORM" = "linux/arm64" ]; then ARCHITECTURE=arm64; GO_SHA256=6c2f29b458b5add0835f18b776f69c8881a6d88428f1484a6da55755e620757e; \
+    elif [ "$TARGETPLATFORM" = "linux/aarch64" ]; then ARCHITECTURE=arm64; GO_SHA256=6c2f29b458b5add0835f18b776f69c8881a6d88428f1484a6da55755e620757e; \
+    else ARCHITECTURE=amd64; GO_SHA256=9849f4e04ee35303714e34fbc3ac8ab44ea3e448a95aa182f91e3b9b79c710ec; fi \
     && cd /opt && wget https://dl.google.com/go/$GOLANG_VERSION.linux-$ARCHITECTURE.tar.gz \
     && echo "$GO_SHA256  $GOLANG_VERSION.linux-$ARCHITECTURE.tar.gz" | sha256sum -c - \
     && tar xf $GOLANG_VERSION.linux-$ARCHITECTURE.tar.gz
@@ -47,20 +47,26 @@ RUN echo -n "GO version: " && go version
 RUN echo -n "GOPATH: " && echo $GOPATH
 
 # install rocksdb
-RUN cd /opt && git clone -b $ROCKSDB_VERSION --depth 1 https://github.com/facebook/rocksdb.git \
-    && test "$(git -C /opt/rocksdb rev-parse HEAD)" = "ae8fb3e5000e46d8d4c9dbf3a36019c0aaceebff"
+# Clone, build and prune happen in one layer so the ~5.5 GB source and object tree never reaches the image;
+# only the headers and the static library (debug info stripped) stay in /opt/rocksdb for CGO_* above.
 # RocksDB must not detect jemalloc: it would link ldb and sst_dump against libjemalloc.so and the package
 # would stop installing with a bare dpkg -i. The Blockbook binary links the static archive instead.
 # The same RUN records which instruction sets RocksDB was compiled for: gcc expands its -m flags
 # (-march=native included) on the CPU that compiled it, which no later step can do. build-deb.sh
 # copies /opt/rocksdb/isa next to the package as <deb>.isa; contrib/scripts/deploy-blockbook.sh
 # checks it against the target CPU. A portable build records flags without extensions.
-RUN cd /opt/rocksdb && ROCKSDB_DISABLE_JEMALLOC=1 CFLAGS=-fPIC CXXFLAGS=-fPIC PORTABLE=$PORTABLE_ROCKSDB DISABLE_WARNING_AS_ERROR=1 make -j 4 release \
+RUN git clone -b $ROCKSDB_VERSION --depth 1 https://github.com/facebook/rocksdb.git /tmp/rocksdb \
+    && test "$(git -C /tmp/rocksdb rev-parse HEAD)" = "ae8fb3e5000e46d8d4c9dbf3a36019c0aaceebff" \
+    && cd /tmp/rocksdb \
+    && ROCKSDB_DISABLE_JEMALLOC=1 CFLAGS=-fPIC CXXFLAGS=-fPIC PORTABLE=$PORTABLE_ROCKSDB DISABLE_WARNING_AS_ERROR=1 make -j 4 release \
     && mflags=$(sed -n 's/^PLATFORM_CXXFLAGS=//p' make_config.mk | tr ' \t' '\n\n' | sed -n '/^-m/p' | tr '\n' ' ') \
+    && mkdir -p /opt/rocksdb \
     && { echo 'rocksdb-isa 1'; echo "flags=$mflags"; gcc -Q --help=target $mflags; } > /opt/rocksdb/isa.tmp \
-    && mv /opt/rocksdb/isa.tmp /opt/rocksdb/isa
-RUN strip /opt/rocksdb/ldb /opt/rocksdb/sst_dump && \
-    cp /opt/rocksdb/ldb /opt/rocksdb/sst_dump /build
+    && mv /opt/rocksdb/isa.tmp /opt/rocksdb/isa \
+    && strip ldb sst_dump && cp ldb sst_dump /build \
+    && cp -r include librocksdb.a /opt/rocksdb/ \
+    && strip --strip-debug /opt/rocksdb/librocksdb.a \
+    && cd / && rm -rf /tmp/rocksdb
 
 ADD Makefile /build/Makefile
 

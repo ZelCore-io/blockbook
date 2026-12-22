@@ -3,12 +3,14 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"html"
 	"html/template"
 	"io"
 	"math"
 	"math/big"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -19,6 +21,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/golang/glog"
@@ -193,12 +196,15 @@ func NewPublicServer(binding string, certFiles string, db *db.RocksDB, chain bch
 	serveMux.HandleFunc(apiDocsPath, s.apiDocsHandler(path))
 	serveMux.HandleFunc(apiDocsPath+"/", s.apiDocsHandler(path))
 	serveMux.HandleFunc(publicPath(path, "openapi.yaml"), s.openAPISpecHandler)
-	// default handler
-	serveMux.HandleFunc(path, s.htmlTemplateHandler(s.explorerIndex))
+	// index pages match only their exact paths; the subtree patterns catch every unmatched path
+	serveMux.HandleFunc(publicPath(path, "{$}"), s.htmlTemplateHandler(s.explorerIndex))
+	serveMux.HandleFunc(publicPath(path, "api/{$}"), s.jsonHandler(s.apiIndex, apiV2))
+	serveMux.HandleFunc(publicPath(path, "api/v1/{$}"), s.jsonHandler(s.apiIndex, apiV2))
+	serveMux.HandleFunc(publicPath(path, "api/v2/{$}"), s.jsonHandler(s.apiIndex, apiV2))
+	serveMux.HandleFunc(path, s.htmlTemplateHandler(s.explorerNotFound))
+	serveMux.HandleFunc(path+"api/", s.jsonHandler(s.apiNotFound, apiV2))
 	// the status page is served from startup, including during initial sync, like the index
 	serveMux.HandleFunc(path+"status", s.htmlTemplateHandler(s.explorerStatus))
-	// default API handler
-	serveMux.HandleFunc(path+"api/", s.jsonHandler(s.apiIndex, apiV2))
 
 	return s, nil
 }
@@ -439,9 +445,14 @@ func serveStaticContent(w http.ResponseWriter, r *http.Request, filename string,
 	if r.Method == http.MethodHead {
 		return
 	}
-	if _, err := w.Write(body); err != nil {
+	if _, err := w.Write(body); err != nil && !clientGone(r, err) {
 		glog.Warning("write response ", err)
 	}
+}
+
+// clientGone reports whether a response write failed because the client disconnected.
+func clientGone(r *http.Request, err error) bool {
+	return r.Context().Err() != nil || errors.Is(err, syscall.EPIPE) || errors.Is(err, syscall.ECONNRESET) || errors.Is(err, net.ErrClosed)
 }
 
 func allowGetOrHead(w http.ResponseWriter, r *http.Request) bool {
@@ -523,7 +534,7 @@ func (s *PublicServer) newTemplateData(r *http.Request) *TemplateData {
 		t.MultiTokenName = bchain.EthereumTokenStandardMap[bchain.MultiToken]
 	}
 	if !s.debug {
-		t.Minified = ".min.11"
+		t.Minified = ".min.12"
 	}
 	if s.is.HasFiatRates {
 		t.RatesSource = s.fiatRates.RatesSource()
@@ -1203,11 +1214,8 @@ func (s *PublicServer) getAddressQueryParams(r *http.Request, accountDetails api
 			voutFilter = api.AddressFilterVoutInputs
 		} else if filterParam == "outputs" {
 			voutFilter = api.AddressFilterVoutOutputs
-		} else {
-			voutFilter, ec := strconv.Atoi(filterParam)
-			if ec != nil || voutFilter < 0 {
-				voutFilter = api.AddressFilterVoutOff
-			}
+		} else if v, ec := strconv.Atoi(filterParam); ec == nil && v >= 0 {
+			voutFilter = v
 		}
 	}
 	switch r.URL.Query().Get("details") {
@@ -1372,15 +1380,6 @@ func (s *PublicServer) explorerBlock(w http.ResponseWriter, r *http.Request) (tp
 }
 
 func (s *PublicServer) explorerIndex(w http.ResponseWriter, r *http.Request) (tpl, *TemplateData, error) {
-	if _, path := splitBinding(s.binding); r.URL.Path != path {
-		if !s.isFullInterface {
-			w.WriteHeader(http.StatusServiceUnavailable)
-			w.Write([]byte("Service unavailable"))
-			return noTpl, nil, nil
-		}
-		// "/" is the mux's catch-all: any other unregistered path is a real 404, not the home page
-		return s.notFoundPage(r)
-	}
 	var si *api.SystemInfo
 	var err error
 	s.metrics.ExplorerViews.With(common.Labels{"action": "index"}).Inc()
@@ -1504,6 +1503,17 @@ func (s *PublicServer) explorerStatus(w http.ResponseWriter, r *http.Request) (t
 	return statusTpl, data, nil
 }
 
+// explorerNotFound serves explorer paths without a handler; until the full interface is
+// connected those paths may still get one, so they are reported as unavailable instead.
+func (s *PublicServer) explorerNotFound(w http.ResponseWriter, r *http.Request) (tpl, *TemplateData, error) {
+	if !s.isFullInterface {
+		w.WriteHeader(http.StatusServiceUnavailable)
+		w.Write([]byte("Service unavailable"))
+		return noTpl, nil, nil
+	}
+	return s.notFoundPage(r)
+}
+
 func (s *PublicServer) explorerSearch(w http.ResponseWriter, r *http.Request) (tpl, *TemplateData, error) {
 	q := strings.TrimSpace(r.URL.Query().Get("q"))
 	var tx *api.Tx
@@ -1512,23 +1522,6 @@ func (s *PublicServer) explorerSearch(w http.ResponseWriter, r *http.Request) (t
 	var err error
 	s.metrics.ExplorerViews.With(common.Labels{"action": "search"}).Inc()
 	if len(q) > 0 {
-		// Check if this is an ENS name for Ethereum chains and check if it is not expired and unique
-		if s.chainParser.GetChainType() == bchain.ChainEthereumType &&
-			strings.HasSuffix(strings.ToLower(q), ".eth") {
-			if ensResolver, ok := s.chain.(interface {
-				ResolveENS(string) (*bchain.ENSResolution, error)
-				CheckENSExpiration(string) (bool, error)
-			}); ok {
-				expired, err := ensResolver.CheckENSExpiration(q)
-				if err == nil && !expired {
-					ensRes, err := ensResolver.ResolveENS(q)
-					if err == nil && ensRes.Address != "" {
-						http.Redirect(w, r, joinURL("/address/", ensRes.Address), http.StatusFound)
-						return noTpl, nil, nil
-					}
-				}
-			}
-		}
 		address, err = s.api.GetXpubAddress(q, 0, 1, api.AccountDetailsBasic, &api.AddressFilter{Vout: api.AddressFilterVoutOff}, 0, "")
 		if err == nil {
 			http.Redirect(w, r, joinURL("/xpub/", url.QueryEscape(address.AddrStr)), http.StatusFound)
@@ -1659,6 +1652,14 @@ func (s *PublicServer) apiIndex(r *http.Request, apiVersion int) (interface{}, e
 	}
 	s.metrics.ExplorerViews.With(common.Labels{"action": "api-index"}).Inc()
 	return s.api.GetSystemInfo(false)
+}
+
+// apiNotFound serves API paths without a handler, see explorerNotFound.
+func (s *PublicServer) apiNotFound(r *http.Request, apiVersion int) (interface{}, error) {
+	if !s.isFullInterface {
+		return nil, api.NewAPIError("Service unavailable", false)
+	}
+	return nil, &notFoundError{"Not found"}
 }
 
 func (s *PublicServer) apiBlockIndex(r *http.Request, apiVersion int) (interface{}, error) {

@@ -1,5 +1,17 @@
 # Changelog
 
+## Unreleased (fork)
+
+Not released yet; `configs/environ.json` is unchanged.
+
+- **Upstream base:** upstream development branch merged through `284208cd` (54 commits after `0cbf6324`). The upstream changes are listed under "Unreleased" below.
+- **One-way database upgrade, dbVersion 7 to 8:** the first start upgrades the database in place on every coin, UTXO and EVM. There is no resync; EVM databases lose the unused `addressAliases` column family. An older binary then refuses the database with `DB is not compatible`. Take a snapshot of the stopped v7 database before the first start: rolling back needs that snapshot or a full resync. Upgrade one replica at a time.
+- **Zcash NU8:** Zebra 7.0.0 to 8.0.1. Zebra 7 cannot follow mainnet past block 3,685,000. Coinbase transactions are V7 from that block and are now recognized as coinbase.
+- **Zcash blocks indexed from block 3,685,000 by an older version:** balances, UTXOs and address history are correct and need no reindex. The indexed coinbase has no input, so it is not reported as coinbase or in `immatureBalance` until it is 100 blocks deep, and coinbase transactions already in the transaction cache keep an empty `vin`. Only a resync, or a snapshot from before that block, restores those inputs.
+- **Kept from the fork:** `unconfirmedBalance` is always returned for `details=basic`, now next to upstream's `immatureBalance`; `nolisten=1` stays in the shared `bitcoin.conf` template (upstream #1851 is not taken).
+- **Changed responses:** an unknown path under `/api/` returns 404 with `{"error":"Not found"}` instead of the status document with 200. `/api/`, `/api/v1/` and `/api/v2/` still return the status with 200; `/api/v1` and `/api/v2` redirect to them. ENS names are no longer resolved.
+- **Changed WebSocket defaults:** 250 `getAccountInfo` accounts per connection (was 42), 128 pending requests (was 48), 5000 addresses per `subscribeAddresses` on UTXO coins (was 1000; EVM stays 1000).
+
 ## 0.6.0+zelcore.2
 
 Bug-fix release on the same upstream base. `0.6.0+zelcore.1` was built from `662342b7`
@@ -162,6 +174,8 @@ confused with upstream `0.6.0`; the tag is `zelcore-v0.6.0+zelcore.1`.
 
 ### Removed
 
+- **Remove ENS reverse aliases and server-side name resolution** ([#1883](https://github.com/trezor/blockbook/pull/1883)): **breaking** – `addressAliases` no longer carries ENS names (contract names remain), and a name such as `vitalik.eth` passed as an address to the API or explorer search returns `400 Invalid address`. Clients must resolve names themselves, as Suite does. The `addressAliases` column family is dropped by the dbVersion 8 migration ([#1944](https://github.com/trezor/blockbook/pull/1944)).
+- **Drop the unused `addressAliases` column family, dbVersion 7 → 8** ([#1944](https://github.com/trezor/blockbook/pull/1944)): **breaking** – the first start migrates the database in place on every coin, UTXO included, with no resync. The upgrade is one-way: an older binary refuses a v8 database with `DB is not compatible`, so a rollback needs a resync or a backup taken before the upgrade.
 - **Remove obsolete Socket.IO interface** ([#1487](https://github.com/trezor/blockbook/pull/1487)): drops the deprecated Socket.IO transport, no longer used by any client.
 
 ## Contributors
